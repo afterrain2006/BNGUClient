@@ -1,0 +1,110 @@
+diff --git a/src/api-shim.ts b/src/api-shim.ts
+index 3d9cd3a..e2983c5 100644
+--- a/src/api-shim.ts
++++ b/src/api-shim.ts
+@@ -837,5 +837,5 @@ const api: any = {
+     resetStats: async () => toCommandResult(await invoke('mqtt_reset_stats'))
+   }
+ };
+-
+ (window as any).api = api;
++void import('./utils/peerVideoBenchmark').then(module => module.preparePeerVideoBenchmark(api));
+diff --git a/src/utils/mjpegStreamRenderer.ts b/src/utils/mjpegStreamRenderer.ts
+index 3eadf99..6b84cd8 100644
+--- a/src/utils/mjpegStreamRenderer.ts
++++ b/src/utils/mjpegStreamRenderer.ts
+@@ -75,6 +75,10 @@ const MAX_STALE_BYTES = 16 * 1024 * 1024
+ const LATENCY_WINDOW = 240
+ 
+ const HEADER_DECODER = new TextDecoder('ascii')
++let benchmarkObserver: ((canvas: HTMLCanvasElement, meta: MjpegFrameMeta) => void) | null = null
++export function setVideoBenchmarkObserver(observer: (canvas: HTMLCanvasElement, meta: MjpegFrameMeta) => void): void {
++  benchmarkObserver = observer
++}
+ 
+ function toInt(value: string | undefined, fallback = 0): number {
+   const parsed = Number(value)
+@@ -560,6 +564,7 @@ export class MjpegStreamRenderer {
+         pushWindow(this.paintWindow, this.lastPaintMs)
+       }
+       this.options.onFrame?.(frame.meta)
++      benchmarkObserver?.(this.canvas, frame.meta)
+     } finally {
+       frame.release()
+     }
+diff --git a/src/utils/peerVideoBenchmark.ts b/src/utils/peerVideoBenchmark.ts
+new file mode 100644
+--- /dev/null
++++ b/src/utils/peerVideoBenchmark.ts
+@@ -0,0 +1,71 @@
++// Instrumentation only. Uses normal Dashboard connection and the original
++// MjpegStreamRenderer; reads the encoded frame barcode rather than X-Frame,
++// because an asynchronous decoder's protocol frame tag can lag its output.
++import { nextTick } from 'vue'
++import { useDashboardStore } from '../store'
++import { addLog } from '../store/log'
++import { setVideoBenchmarkObserver } from './mjpegStreamRenderer'
++
++interface BenchmarkBridge {
++  getSetting: (key: string) => Promise<unknown>
++  mqtt: { connect: (config: unknown) => Promise<unknown> }
++}
++export async function preparePeerVideoBenchmark(api: BenchmarkBridge): Promise<void> {
++  try {
++    const value = await api.getSetting('codexVideoBenchmark')
++    if (!value || typeof value !== 'object' || !('collectorPort' in value) || typeof value.collectorPort !== 'number') return
++    api.mqtt.connect = async () => ({ success: false, status: 'disconnected', connected: false })
++    await startPeerVideoBenchmark(value.collectorPort)
++  } catch (error: unknown) { addLog('error', 'Local video benchmark setup failed', error) }
++}
++
++export async function startPeerVideoBenchmark(collectorPort: number): Promise<void> {
++  if (!Number.isInteger(collectorPort) || collectorPort < 1024 || collectorPort > 65535) {
++    throw new Error('Invalid local collector port')
++  }
++  await new Promise(resolve => setTimeout(resolve, 1500))
++  const store = useDashboardStore()
++  const stripe = document.createElement('canvas')
++  stripe.width = 800
++  stripe.height = 1
++  const ctx = stripe.getContext('2d', { willReadFrequently: true })
++  if (!ctx) throw new Error('Cannot create measurement canvas')
++  let last = -1
++  let rows: string[] = []
++  let flushing = false
++  const endpoint = `http://127.0.0.1:${collectorPort}/frames`
++  setVideoBenchmarkObserver((canvas, meta) => {
++    const at = Date.now()
++    if (!canvas.width || !canvas.height) return
++    ctx.drawImage(canvas, 0, 0, canvas.width, canvas.height, 0, -32, 1920, 1080)
++    const pixels = ctx.getImageData(0, 0, 800, 1).data
++    let code = 0
++    for (let bit = 0; bit < 16; bit++) {
++      code |= (pixels[(32 + bit * 48 + 24) * 4] > 127 ? 1 : 0) << bit
++    }
++    if ((code & 7) !== 5 || (code >> 13) !== 2) return
++    const sequence = (code >> 3) & 1023
++    if (sequence >= 300 || sequence === last) return
++    last = sequence
++    rows.push(`peer-canvas-submit,${sequence},${at}`)
++    const tagAhead = ((meta.frameNumber % 300) - sequence + 300) % 300
++    rows.push(`peer-metadata-ahead,${tagAhead},${at}`)
++  })
++  setInterval(() => {
++    if (flushing || !rows.length) return
++    const batch = rows
++    rows = []
++    flushing = true
++    void fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: batch.join('\n') + '\n' })
++      .catch((error: unknown) => { rows = batch.concat(rows); addLog('error', 'Benchmark collector failed', error) })
++      .finally(() => { flushing = false })
++  }, 500)
++  store.setVideoSource('udp')
++  store.udpConfig = { host: '127.0.0.1', sourceHost: '127.0.0.1', port: 3335, bufferSize: 4 * 1024 * 1024, codec: 'h265' }
++  store.activeTab = 'video'
++  store.isSettingsVisible = true
++  await nextTick()
++  const button = [...document.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent?.trim() === '应用并连接')
++  if (!button) throw new Error('Normal Dashboard connect button not found')
++  button.click()
++}

@@ -789,6 +789,78 @@ let udpMediaStream: MediaStream | null = null
 let pendingUdpImage: HTMLImageElement | null = null // 复用 Image 对象减少 GC
 const udpDirectCanvasActive = ref(false)
 const udpBackendMjpegActive = ref(false)
+const udpNativeActive = ref(false)
+const videoAreaEl = ref<HTMLElement | null>(null)
+let nativeResizeObserver: ResizeObserver | null = null
+let nativeViewportAnimation = 0
+let benchmarkAnimation = 0
+let benchmarkMode = false
+let benchmarkNativeCleanup: (() => void) | null = null
+
+async function startNativeBenchmark(): Promise<void> {
+  let sequence = -1
+  let last = -1
+  benchmarkNativeCleanup = await window.api.udpStream.onBenchmarkNativeFrame((value: number) => { sequence = value })
+  const sample = () => {
+    if (!benchmarkMode || !udpNativeActive.value) return
+    if (sequence >= 0 && sequence !== last) {
+      last = sequence
+      void window.api.udpStream.recordBenchmarkFrame(sequence, Date.now())
+    }
+    benchmarkAnimation = requestAnimationFrame(sample)
+  }
+  benchmarkAnimation = requestAnimationFrame(sample)
+}
+
+async function syncNativeViewport(): Promise<void> {
+  if (!udpNativeActive.value || !videoAreaEl.value) return
+  const rect = videoAreaEl.value.getBoundingClientRect()
+  const ratio = window.devicePixelRatio || 1
+  await window.api.udpStream.setNativeViewport({
+    x: Math.round(rect.x * ratio), y: Math.round(rect.y * ratio),
+    width: Math.max(1, Math.round(rect.width * ratio)), height: Math.max(1, Math.round(rect.height * ratio)),
+    zoom: videoZoom.value, visible: true
+  })
+}
+function scheduleNativeViewport(): void {
+  cancelAnimationFrame(nativeViewportAnimation)
+  nativeViewportAnimation = requestAnimationFrame(() => { void syncNativeViewport().catch(console.error) })
+}
+watch([udpNativeActive, videoZoom], () => {
+  document.documentElement.classList.toggle('native-video-active', udpNativeActive.value)
+  scheduleNativeViewport()
+})
+
+// Enabled only by the local benchmark launcher. Reads the test clip's frame
+// number after browser JPEG decode; never runs during normal video reception.
+function startMjpegBenchmark(): void {
+  const canvas = document.createElement('canvas')
+  canvas.width = 800; canvas.height = 1
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  let last = -1
+  const sample = () => {
+    if (!benchmarkMode || !udpBackendMjpegActive.value || !ctx) return
+    const image = udpMjpegImageEl.value
+    if (image?.naturalWidth) {
+      ctx.drawImage(image, 0, 0, image.naturalWidth, image.naturalHeight, 0, -32, 1920, 1080)
+      const pixels = ctx.getImageData(0, 0, 800, 1).data
+      let code = 0
+      for (let bit = 0; bit < 16; bit++) {
+        const index = (32 + bit * 48 + 24) * 4
+        code |= (pixels[index] > 127 ? 1 : 0) << bit
+      }
+      if ((code & 7) === 5 && (code >> 13) === 2) {
+        const sequence = (code >> 3) & 1023
+        if (sequence < 300 && sequence !== last) {
+          last = sequence
+          void window.api.udpStream.recordBenchmarkFrame(sequence, Date.now())
+        }
+      }
+    }
+    benchmarkAnimation = requestAnimationFrame(sample)
+  }
+  benchmarkAnimation = requestAnimationFrame(sample)
+}
 const udpMjpegImageEl = ref<HTMLImageElement | null>(null)
 const udpMjpegStreamUrl = ref('')
 type UdpFrameInfoLike = {
@@ -808,6 +880,7 @@ type ActiveUdpCodec = Exclude<UdpCodecPreference, 'auto'>
 type UdpActualFrameType = 'jpeg' | 'h264' | 'h265' | 'unknown'
 type UdpCodecOption = { value: UdpCodecPreference; label: string; disabled?: boolean }
 type DecodeCapabilities = {
+  nativeVideoAvailable?: boolean
   nativeDecodeAvailable?: boolean
   gpuDecodeAvailable?: boolean
   backendFfmpegAvailable?: boolean
@@ -858,8 +931,12 @@ const codecOptions = computed<UdpCodecOption[]>(() => [
   { value: 'auto', label: '自动检测' },
   { value: 'mjpeg', label: 'MJPEG' },
   { value: 'h264', label: 'H.264（前端解码已移除）', disabled: true },
-  { value: 'h265', label: 'H.265 (HEVC，后端解码→MJPEG)' }
+  { value: 'h265', label: 'H.265（官方图传）' }
 ])
+
+watch(() => udpConfig.value.renderer, value => {
+  if (!value) udpConfig.value.renderer = 'auto'
+}, { immediate: true })
 
 watch(
   () => udpConfig.value.codec,
@@ -1123,6 +1200,7 @@ function applyUdpStatsPayload(payload: UdpStatsEventPayload | null | undefined):
 
   if (hasOutput) {
     videoSize.value = { width: outputWidth, height: outputHeight }
+    if (udpNativeActive.value) videoStatus.value = ''
   }
 }
 
@@ -1160,6 +1238,8 @@ function stopUdpStatsPoller(): void {
 
 function formatUdpDecoderBackendLabel(backend: string | undefined): string {
   switch (backend) {
+    case 'native-d3d11va':
+      return '原生 GPU 硬解'
     case 'internal-ffmpeg':
       return '内置 FFmpeg'
     case 'gpu-ffmpeg':
@@ -1254,6 +1334,7 @@ async function startUdpStream(): Promise<void> {
     udpRenderPumpRunning = false
     udpRenderPumpScheduled = false
     udpBackendMjpegActive.value = false
+    udpNativeActive.value = false
     udpMjpegStreamUrl.value = ''
     resetUdpStatsForNewStream()
 
@@ -1264,6 +1345,20 @@ async function startUdpStream(): Promise<void> {
       requestedUdpCodec
     )
     activeUdpCodec = effectiveUdpCodec as ActiveUdpCodec
+    const preference = udpConfig.value.renderer ?? 'auto'
+    const capabilities = await getDecodeCapabilities()
+    const renderer = preference === 'auto'
+      ? (requestedUdpCodec !== 'mjpeg' && capabilities?.nativeVideoAvailable ? 'native' : 'mjpeg')
+      : preference
+    if (renderer === 'native' && !capabilities?.nativeVideoAvailable) {
+      throw new Error('此版本未包含原生硬解，请选择兼容显示')
+    }
+    if (renderer === 'native' && requestedUdpCodec === 'mjpeg') {
+      throw new Error('原生硬解需要 H.265 视频；MJPEG 视频请选择兼容显示')
+    }
+    udpNativeActive.value = renderer === 'native'
+    if (udpNativeActive.value) { await nextTick(); await syncNativeViewport() }
+    if (benchmarkMode && renderer === 'native') await startNativeBenchmark()
     videoStatus.value = '正在初始化视频流...'
 
     // 1. 初始化 Canvas 上下文
@@ -1321,7 +1416,8 @@ async function startUdpStream(): Promise<void> {
       bufferSize: udpConfig.value.bufferSize,
       codec: effectiveUdpCodec,
       requestedCodec: requestedUdpCodec,
-      codecDecisionReason: lastUdpCodecDecisionReason
+      codecDecisionReason: renderer === 'native' ? 'H.265 decoded and presented on D3D11 GPU surfaces' : lastUdpCodecDecisionReason,
+      renderer
     })
 
     const udpStartSuccess = typeof result === 'boolean' ? result : Boolean(result?.success)
@@ -1335,22 +1431,23 @@ async function startUdpStream(): Promise<void> {
         result && typeof result === 'object' && 'mjpegStreamUrl' in result
           ? String((result as any).mjpegStreamUrl || '')
           : ''
-      if (effectiveUdpCodec === 'mjpeg') {
+      if (renderer === 'mjpeg') {
         if (!mjpegStreamUrl) {
           throw new Error('Backend MJPEG stream URL missing')
         }
         udpMjpegStreamUrl.value = `${mjpegStreamUrl}${mjpegStreamUrl.includes('?') ? '&' : '?'}t=${Date.now()}`
         udpBackendMjpegActive.value = true
         udpDirectCanvasActive.value = false
+        if (benchmarkMode) startMjpegBenchmark()
       }
-      cameraStatus.value = `UDP [${codecLabel}] (${udpConfig.value.port})`
+      cameraStatus.value = `UDP [${renderer === 'native' ? '原生硬解' : '兼容显示'}] (${udpConfig.value.port})`
       videoStatus.value = '等待首帧...'
       wasConnected.value = true
       if (effectiveUdpCodec === 'mjpeg') {
         startUdpStatsPoller()
       }
       console.log(
-        `[UDP] Negotiated codec mode: requested=${requestedUdpCodec}, effective=${effectiveUdpCodec}, renderer=backend-mjpeg`
+        `[UDP] Negotiated codec mode: requested=${requestedUdpCodec}, effective=${effectiveUdpCodec}, renderer=${renderer}`
       )
 
       // 启动 FPS 计算定时器
@@ -1387,6 +1484,10 @@ async function startUdpStream(): Promise<void> {
  * 停止 UDP 视频流接收
  */
 async function stopUdpStream(): Promise<void> {
+  cancelAnimationFrame(benchmarkAnimation)
+  benchmarkNativeCleanup?.()
+  benchmarkNativeCleanup = null
+  udpNativeActive.value = false
   stopUdpStatsPoller()
 
   if (udpFpsTimer) {
@@ -2286,6 +2387,9 @@ onMounted(async () => {
 
   // 等待 DOM 更新后加载各个面板的组件配置
   await nextTick()
+  nativeResizeObserver = new ResizeObserver(scheduleNativeViewport)
+  if (videoAreaEl.value) nativeResizeObserver.observe(videoAreaEl.value)
+  window.addEventListener('resize', scheduleNativeViewport)
   loadPanelWidgets()
 
   try {
@@ -2383,7 +2487,14 @@ onMounted(async () => {
     console.warn('[Dashboard] 无法加载机器人类型:', error)
   }
 
-  if (window.api?.mqtt && !mqttAutoConnectAttempted && mqttStatus.value !== 'connected') {
+  const benchmark = await window.api.udpStream.getBenchmarkConfig()
+  benchmarkMode = Boolean(benchmark)
+  if (benchmark) {
+    videoSource.value = 'udp'
+    udpConfig.value = { ...udpConfig.value, host: '127.0.0.1', sourceHost: '127.0.0.1', port: benchmark.port, codec: 'h265', renderer: benchmark.renderer }
+    await startUdpStream()
+  }
+  if (!benchmark && window.api?.mqtt && !mqttAutoConnectAttempted && mqttStatus.value !== 'connected') {
     mqttAutoConnectAttempted = true
     void connectMqtt({ auto: true })
   }
@@ -2393,6 +2504,11 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  nativeResizeObserver?.disconnect()
+  cancelAnimationFrame(nativeViewportAnimation)
+  cancelAnimationFrame(benchmarkAnimation)
+  window.removeEventListener('resize', scheduleNativeViewport)
+  document.documentElement.classList.remove('native-video-active')
   window.removeEventListener('blur', releaseControl)
   stopControlConnectionWatch()
   controlOutput.sender.dispose()
@@ -2784,10 +2900,10 @@ watch(isAnyMenuOpen, open => { if (open) releaseControl() }, { flush: 'sync' })
 </script>
 
 <template>
-  <div class="dashboard-root">
-    <main class="video-stream-area">
+  <div class="dashboard-root" :class="{ 'native-video': udpNativeActive }">
+    <main ref="videoAreaEl" class="video-stream-area">
       <video
-        v-show="!udpDirectCanvasActive && !udpBackendMjpegActive"
+        v-show="!udpDirectCanvasActive && !udpBackendMjpegActive && !udpNativeActive"
         ref="videoEl"
         class="video-stream"
         :style="{ transform: `scale(${videoZoom})` }"
@@ -3367,6 +3483,15 @@ watch(isAnyMenuOpen, open => { if (open) releaseControl() }, { flush: 'sync' })
                   </div>
                 </div>
 
+                <div class="form-item">
+                  <label for="udp-renderer">画面显示方式</label>
+                  <select id="udp-renderer" v-model="udpConfig.renderer" class="codec-select">
+                    <option value="auto">自动选择</option>
+                    <option value="native">原生硬解（Windows）</option>
+                    <option value="mjpeg">兼容显示（旧版）</option>
+                  </select>
+                  <p class="codec-hint">原生硬解直接显示 H.265 视频；不支持时可切换兼容显示。更改后重新连接生效。</p>
+                </div>
                 <div class="codec-hint">
                   <template v-if="udpConfig.codec === 'auto'"> 自动检测帧格式（推荐） </template>
                   <template v-else-if="udpConfig.codec === 'mjpeg'">
@@ -3927,6 +4052,7 @@ watch(isAnyMenuOpen, open => { if (open) releaseControl() }, { flush: 'sync' })
   transform: translateZ(0);
   contain: layout style paint;
 }
+.dashboard-root.native-video, .native-video .video-stream-area { background: transparent; }
 
 /* HUD 交互层 */
 .hud-layer {

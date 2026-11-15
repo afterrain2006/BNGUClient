@@ -200,6 +200,14 @@ select:disabled {
   min-width: 100px;
 }
 
+html.native-video-active,
+html.native-video-active body,
+html.native-video-active #app,
+html.native-video-active .workspace-root {
+  background: transparent !important;
+  transition: none;
+}
+
 body {
   min-height: 100vh;
   color: var(--color-text);

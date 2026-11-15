@@ -30,7 +30,8 @@ export const DEFAULT_UDP_CONFIG = {
   sourceHost: '',
   port: 3334,
   bufferSize: 4 * 1024 * 1024,
-  codec: 'auto' as const
+  codec: 'auto' as const,
+  renderer: 'auto' as const
 }
 
 /**

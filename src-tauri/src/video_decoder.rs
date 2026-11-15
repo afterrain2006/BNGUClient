@@ -342,6 +342,7 @@ pub fn get_decode_capabilities() -> serde_json::Value {
     };
     serde_json::json!({
         "nativeDecodeAvailable": true,
+        "nativeVideoAvailable": crate::native_video::AVAILABLE,
         "gpuDecodeAvailable": gpu_available,
         "backendFfmpegAvailable": gpu_available,
         "internalFfmpegAvailable": internal_available,

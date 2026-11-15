@@ -17,6 +17,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 default = []
+# Windows D3D11VA decode + DirectComposition presentation (shared FFmpeg SDK).
+native-video = []
 # Embedded FFmpeg static libraries. Build the static libs with
 # scripts/build-ffmpeg-minimal.ps1 / .sh before enabling this feature.
 internal-ffmpeg = []

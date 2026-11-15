@@ -130,6 +130,43 @@ fn main() {
         link_internal_ffmpeg(&target_os);
         compile_ffmpeg_shim(&target_os);
     }
+    if target_os == "windows" && std::env::var("CARGO_FEATURE_NATIVE_VIDEO").is_ok() {
+        assert!(
+            std::env::var("CARGO_FEATURE_INTERNAL_FFMPEG").is_err(),
+            "native-video uses a shared FFmpeg SDK; do not combine it with internal-ffmpeg"
+        );
+        let sdk =
+            std::path::PathBuf::from(std::env::var("BNGU_FFMPEG_SDK").expect(
+                "Set BNGU_FFMPEG_SDK to an FFmpeg shared SDK containing include/, lib/, bin/",
+            ));
+        assert!(
+            sdk.join("include/libavcodec/avcodec.h").is_file(),
+            "FFmpeg SDK headers missing"
+        );
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .opt_level(3)
+            .define("NOMINMAX", None)
+            .define("WIN32_LEAN_AND_MEAN", None)
+            .flag_if_supported("/EHsc")
+            .flag_if_supported("/utf-8")
+            .include(sdk.join("include"))
+            .warnings(false)
+            .file("src/native_video.cpp")
+            .compile("bngu_native_video");
+        println!(
+            "cargo:rustc-link-search=native={}",
+            sdk.join("lib").display()
+        );
+        for lib in [
+            "avcodec", "avutil", "d3d11", "dxgi", "dxguid", "dcomp", "ole32",
+        ] {
+            println!("cargo:rustc-link-lib=dylib={lib}");
+        }
+        println!("cargo:rerun-if-env-changed=BNGU_FFMPEG_SDK");
+        println!("cargo:rerun-if-changed=src/native_video.cpp");
+    }
 }
 
 /// Compile the C accessor shim (`src/ffmpeg_shim.c`) against the vendored

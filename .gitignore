@@ -84,3 +84,5 @@ src-tauri/vendor/ffmpeg-static/
 
 # Local field-test captures and investigation scripts
 /artifacts/engine-debug-2026-10-24/
+/artifacts/native-video-2026-11-15/
+/artifacts/video-reference-2026-11-15/

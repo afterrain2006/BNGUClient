@@ -25,6 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
+#[cfg(windows)]
+use tauri::Manager;
 use tauri::{
     ipc::{Channel, InvokeResponseBody},
     AppHandle, Emitter,
@@ -57,9 +59,11 @@ pub struct UdpConfig {
     pub requested_codec: Option<String>,
     #[serde(default)]
     pub codec_decision_reason: Option<String>,
-    pub codec: String, // Frontend decoding removed; output is normalized to backend MJPEG.
+    pub codec: String, // Backend decode output; renderer selects native GPU or MJPEG.
     #[serde(default)]
     pub jpeg_quality: Option<u8>, // Backend MJPEG fallback quality.
+    #[serde(default)]
+    pub renderer: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -69,6 +73,8 @@ pub struct FrameInfo {
     pub is_keyframe: bool,
     pub timestamp: u64,
     pub nal_type: Option<u8>,
+    #[serde(skip)]
+    pub sequence: u16,
 }
 
 #[derive(Serialize)]
@@ -167,6 +173,7 @@ struct PendingH265Frame {
     #[allow(dead_code)]
     is_keyframe: bool,
     reset_decoder: bool,
+    sequence: u16,
 }
 
 struct H265DecodeQueue {
@@ -303,8 +310,35 @@ pub async fn udp_stream_start(
     info!(addr = %bind_addr, "UDP listening (high-perf assembly engine)");
 
     let requested_output_codec = config.codec.clone();
-    let output_codec = "mjpeg".to_string();
-    if requested_output_codec != "mjpeg" {
+    let native = match config.renderer.as_deref().unwrap_or("mjpeg") {
+        "native" if crate::native_video::AVAILABLE => true,
+        "native" => return Err("此版本未包含原生硬解，请选择兼容显示".into()),
+        "mjpeg" | "auto" => false,
+        _ => return Err("Unknown video renderer".into()),
+    };
+    let native_target = if native {
+        #[cfg(windows)]
+        {
+            let window = app
+                .get_webview_window("main")
+                .ok_or("Main window unavailable")?;
+            let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as usize;
+            Some((
+                hwnd,
+                app.state::<crate::native_video::NativeVideoState>()
+                    .0
+                    .clone(),
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            return Err("原生硬解目前仅支持 Windows".into());
+        }
+    } else {
+        None
+    };
+    let output_codec = if native { "native" } else { "mjpeg" }.to_string();
+    if requested_output_codec != "mjpeg" && !native {
         info!(
             requested_output_codec = %requested_output_codec,
             "frontend compressed passthrough disabled; forcing backend MJPEG output"
@@ -330,7 +364,7 @@ pub async fn udp_stream_start(
     let channel = frame_channel.clone();
     info!(
         codec = %output_codec,
-        mode = "backend MJPEG stream",
+        mode = if native { "native GPU surface" } else { "backend MJPEG stream" },
         "output codec mode"
     );
     info!(
@@ -358,6 +392,7 @@ pub async fn udp_stream_start(
             source_filter,
             mjpeg_broadcaster,
             jpeg_quality,
+            native_target,
         )
         .await;
     });
@@ -369,7 +404,8 @@ pub async fn udp_stream_start(
 
     Ok(serde_json::json!({
         "success": true,
-        "mjpegStreamUrl": mjpeg_stream_url
+        "mjpegStreamUrl": mjpeg_stream_url,
+        "renderer": if native { "native" } else { "mjpeg" }
     }))
 }
 
@@ -445,6 +481,7 @@ async fn udp_receive_loop(
     source_filter: Option<IpAddr>,
     mjpeg_broadcaster: Option<Arc<MjpegBroadcaster>>,
     jpeg_quality: u8,
+    native_target: Option<(usize, Arc<StdMutex<crate::native_video::Viewport>>)>,
 ) {
     // Pre-allocate receive buffer (max UDP datagram = ~65KB)
     let mut buf = vec![0u8; 65536];
@@ -483,11 +520,24 @@ async fn udp_receive_loop(
         let ch_w = frame_channel.clone();
         let stats_w = Arc::clone(&stats);
         let mjpeg_w = mjpeg_broadcaster.clone();
+        let app_w = app.clone();
         let frame_interval = Duration::from_millis((1000 / MJPEG_FALLBACK_MAX_FPS.max(1)) as u64);
         let handle = std::thread::Builder::new()
             .name("udp-h265-decoder".into())
             .spawn(move || {
                 let mut dec: Option<SmartDecoder> = None;
+                let mut native_dec = match native_target {
+                    Some((hwnd, viewport)) => match crate::native_video::NativePresenter::new(hwnd, viewport) {
+                        Ok(decoder) => Some(decoder),
+                        Err(e) => {
+                            error!(error = %e, "native video initialization failed");
+                            stats_w.errors.fetch_add(1, Ordering::Relaxed);
+                            let _ = app_w.emit("udp-stream-error", format!("原生硬解初始化失败：{e}；可切换兼容显示"));
+                            return;
+                        }
+                    },
+                    None => None,
+                };
                 let mut last_publish = Instant::now()
                     .checked_sub(frame_interval)
                     .unwrap_or_else(Instant::now);
@@ -511,6 +561,50 @@ async fn udp_receive_loop(
                     }
 
                     stats_w.record_decode_queue_wait(pending.enqueued_at.elapsed());
+
+                    if let Some(d) = native_dec.as_mut() {
+                        let began = Instant::now();
+                        let result = d.decode(&pending.data, pending.sequence, pending.reset_decoder);
+                        stats_w.record_decoder_call(began.elapsed());
+                        stats_w.set_decoder_backend("native-d3d11va");
+                        match result {
+                            Ok(output) if output.frames > 0 => {
+                                if crate::native_video::video_benchmark_config().is_some() {
+                                    let _ = app_w.emit("video-benchmark-native-frame", output.sequence);
+                                }
+                                if stats_w.decoded_frames.load(Ordering::Relaxed) == 0 {
+                                    info!(vendor = output.vendor, width = output.width, height = output.height, "native GPU video started");
+                                }
+                                stats_w.decoded_frames.fetch_add(output.frames, Ordering::Relaxed);
+                                stats_w.received_frames.fetch_add(output.frames, Ordering::Relaxed);
+                                stats_w.last_frame_time.store(crate::native_video::epoch_ms() as u64, Ordering::Relaxed);
+                                stats_w.set_frame_dimensions(output.width, output.height, output.width, output.height);
+                                let (lock, _) = &*slot;
+                                let mut guard = lock.lock().unwrap();
+                                if guard.frames.len() <= H265_DECODE_QUEUE_CAPACITY { guard.warming_up = false; }
+                            }
+                            Ok(_) => {},
+                            Err(e) if e.recoverable => {
+                                warn!(error = %e.message, "native HEVC bitstream error; waiting for keyframe");
+                                let (lock, _) = &*slot;
+                                let mut guard = lock.lock().unwrap();
+                                let dropped = guard.frames.len() as u32;
+                                guard.frames.clear(); guard.needs_keyframe = true; guard.warming_up = true;
+                                stats_w.dropped_frames.fetch_add(dropped, Ordering::Relaxed);
+                                stats_w.dropped_old_frames.fetch_add(dropped, Ordering::Relaxed);
+                                stats_w.decode_queue_depth.store(0, Ordering::Relaxed);
+                                stats_w.decoder_waiting_keyframe.store(true, Ordering::Relaxed);
+                                stats_w.errors.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                error!(error = %e.message, "native video decode/present failed");
+                                stats_w.errors.fetch_add(1, Ordering::Relaxed);
+                                let _ = app_w.emit("udp-stream-error", format!("原生硬解失败：{}；可切换兼容显示", e.message));
+                                break;
+                            }
+                        }
+                        continue;
+                    }
 
                     if pending.reset_decoder {
                         dec = None;
@@ -634,6 +728,9 @@ async fn udp_receive_loop(
                 last_total_bytes = total_bytes;
 
                 let snapshot = stats.snapshot();
+                if crate::native_video::video_benchmark_config().is_some() {
+                    info!(fps, stats = %serde_json::to_string(&snapshot).unwrap_or_default(), "video benchmark stats");
+                }
                 let _ = app.emit("udp-stream-stats", serde_json::json!({
                     "fps": fps,
                     "bytesPerSecond": bps,
@@ -700,7 +797,8 @@ async fn udp_receive_loop(
                         if fragment_index == 0 && payload.len() as u32 == total_frame_size {
                             stats.assembled_frames.fetch_add(1, Ordering::Relaxed);
                             stats.record_assembly_latency(Duration::ZERO);
-                            let info = detect_frame_type(payload);
+                            let mut info = detect_frame_type(payload);
+                            info.sequence = frame_number;
                             if output_codec == "h265" && info.r#type == "h265" {
                                 let packet =
                                     build_ipc_frame(frame_type_code(&info.r#type), info.is_keyframe, payload);
@@ -777,7 +875,8 @@ async fn udp_receive_loop(
                             if let Some(finished) = in_flight_frames.remove(&frame_number) {
                                 stats.assembled_frames.fetch_add(1, Ordering::Relaxed);
                                 stats.record_assembly_latency(finished.elapsed());
-                                let info = detect_frame_type(finished.payload());
+                                let mut info = detect_frame_type(finished.payload());
+                                info.sequence = frame_number;
                                 if output_codec == "h265" && info.r#type == "h265" {
                                     let packet =
                                         finished.finalize_prefixed(&ipc_header_for_info(&info));
@@ -1002,6 +1101,16 @@ fn send_frame_to_frontend(
     h265_slot: &Arc<(StdMutex<H265DecodeQueue>, Condvar)>,
     mjpeg_broadcaster: &Option<Arc<MjpegBroadcaster>>,
 ) {
+    if output_codec == "native" && info.r#type != "h265" {
+        if stats.errors.fetch_add(1, Ordering::Relaxed) == 0 {
+            let _ = app.emit(
+                "udp-stream-error",
+                "原生硬解需要 H.265 视频；其他格式请选择兼容显示",
+            );
+        }
+        stats.dropped_frames.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if output_codec == "mjpeg" && info.r#type == "jpeg" {
         stats.received_frames.fetch_add(1, Ordering::Relaxed);
         stats
@@ -1111,6 +1220,7 @@ fn send_frame_to_frontend(
             enqueued_at: Instant::now(),
             is_keyframe: info.is_keyframe,
             reset_decoder,
+            sequence: info.sequence,
         });
         stats
             .decode_queue_depth

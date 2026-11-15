@@ -138,6 +138,7 @@ pub(super) fn detect_frame_type(data: &[u8]) -> FrameInfo {
 
     if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
         return FrameInfo {
+            sequence: 0,
             r#type: "jpeg".into(),
             is_keyframe: true,
             timestamp,
@@ -147,18 +148,21 @@ pub(super) fn detect_frame_type(data: &[u8]) -> FrameInfo {
 
     match analyze_annex_b_frame(data) {
         Some((AnnexBCodec::H265, nal_type, is_keyframe)) => FrameInfo {
+            sequence: 0,
             r#type: "h265".into(),
             is_keyframe,
             timestamp,
             nal_type: Some(nal_type),
         },
         Some((AnnexBCodec::H264, nal_type, is_keyframe)) => FrameInfo {
+            sequence: 0,
             r#type: "h264".into(),
             is_keyframe,
             timestamp,
             nal_type: Some(nal_type),
         },
         None => FrameInfo {
+            sequence: 0,
             r#type: "unknown".into(),
             is_keyframe: false,
             timestamp,

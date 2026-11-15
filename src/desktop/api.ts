@@ -354,6 +354,12 @@ const api: any = {
   onMaximizedStateChanged: () => { return () => {}; },
   
   udpStream: {
+    onBenchmarkNativeFrame: async (cb: (sequence: number) => void) =>
+      await listen<number>('video-benchmark-native-frame', event => cb(event.payload)),
+    setNativeViewport: async (viewport: { x: number; y: number; width: number; height: number; zoom: number; visible: boolean }) =>
+      await invoke('native_video_set_viewport', { viewport }),
+    getBenchmarkConfig: async () => await invoke<{ renderer: 'native' | 'mjpeg'; port: number } | null>('video_benchmark_config'),
+    recordBenchmarkFrame: async (sequence: number, atMs: number) => await invoke('video_benchmark_frame', { sequence, atMs }),
     getDecodeCapabilities: async () => await invoke('get_decode_capabilities'),
     start: async (config: any) => {
       try {

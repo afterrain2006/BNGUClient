@@ -65,6 +65,7 @@ export interface UdpConfig {
   port: number
   bufferSize: number
   codec: UdpCodecType
+  renderer?: 'auto' | 'native' | 'mjpeg'
 }
 
 /**

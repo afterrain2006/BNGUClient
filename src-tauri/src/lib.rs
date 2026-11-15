@@ -1,5 +1,6 @@
 mod config;
 mod mqtt_client;
+mod native_video;
 mod udp_bridge;
 mod video_decoder;
 
@@ -114,6 +115,7 @@ fn create_main_window(app: &mut tauri::App) -> tauri::Result<tauri::WebviewWindo
         .unwrap_or_default();
     tauri::WebviewWindowBuilder::from_config(app, &config)?
         .data_directory(config::get_webview_data_dir())
+        .transparent(cfg!(all(windows, feature = "native-video")))
         .build()
 }
 
@@ -197,6 +199,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(udp_bridge::UdpBridgeState::default())
         .manage(mqtt_client::MqttState::default())
+        .manage(native_video::NativeVideoState::default())
         .setup(|app| {
             let window = create_main_window(app)?;
             let _ = window.set_fullscreen(true);
@@ -266,7 +269,10 @@ pub fn run() {
             mqtt_client::local_broker::mqtt_start_local_broker,
             mqtt_client::local_broker::mqtt_stop_local_broker,
             mqtt_client::local_broker::mqtt_get_local_broker_status,
-            video_decoder::get_decode_capabilities
+            video_decoder::get_decode_capabilities,
+            native_video::native_video_set_viewport,
+            native_video::video_benchmark_config,
+            native_video::video_benchmark_frame
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {

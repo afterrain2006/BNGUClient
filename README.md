@@ -42,6 +42,7 @@ npm.cmd run tauri -- dev
 | 用户名 | 按数据服务要求填写，不需要时留空 |
 | UDP 监听端口 | 默认 `3334`，与视频发送端配置的目标端口一致 |
 | 编码类型 | 通常保留自动检测，也可按视频来源指定格式 |
+| 画面显示方式 | 自动选择；包含原生功能的 Windows 版本可选原生硬解，其他情况用兼容显示 |
 
 在网络页连接状态数据，在“机器人”页选择对应的机器人。使用图传时，在“视频源”页选择 UDP，并点击“应用并连接”。检查画面和机器人状态正常后，返回画面点击“启用键鼠控制”。
 
@@ -88,6 +89,8 @@ BNGUClient/
 ## 想生成 exe 或更新代码
 
 Windows 在项目根目录运行 `npm.cmd run build:desktop`，完成后程序在 `src-tauri/target/release/BNGUClient.exe`。`npm run build` **只生成网页文件，不生成 exe**。
+
+要编译新的 Windows H.265 原生显示版本，或比较两种显示方式的延迟，见 [原生视频说明](docs/native-video.md)。普通构建仍使用兼容路径。
 
 不要只把 exe 拷到另一台电脑就认为能用了，还要确认程序需要的资源文件和运行环境。安装包、Linux 启动和安全更新步骤见 [安装指南](docs/installation-and-usage.md)。
 

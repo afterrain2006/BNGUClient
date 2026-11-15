@@ -145,7 +145,9 @@ impl AtomicStats {
     }
 
     pub(super) fn set_decoder_backend(&self, backend_name: &str) {
-        let code = if backend_name.starts_with("internal") {
+        let code = if backend_name == "native-d3d11va" {
+            5
+        } else if backend_name.starts_with("internal") {
             1
         } else if backend_name.starts_with("gpu") {
             2
@@ -178,6 +180,7 @@ impl AtomicStats {
             2 => "gpu-ffmpeg",
             3 => "cpu-libde265",
             4 => "mjpeg-passthrough",
+            5 => "native-d3d11va",
             _ => "unknown",
         }
         .to_string();

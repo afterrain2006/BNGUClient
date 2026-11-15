@@ -184,6 +184,7 @@ const props = defineProps<{
     port?: number
     bufferSize?: number
     codec?: string
+    renderer?: 'auto' | 'native' | 'mjpeg'
   }
 }>()
 
@@ -349,7 +350,8 @@ function syncUdpConfigToStore(): void {
     sourceHost: props.udpConfig?.sourceHost ?? DEFAULT_UDP_CONFIG.sourceHost,
     port: udpPort.value,
     bufferSize: props.udpConfig?.bufferSize ?? DEFAULT_UDP_CONFIG.bufferSize,
-    codec: udpCodec.value as UdpCodecType
+    codec: udpCodec.value as UdpCodecType,
+    renderer: props.udpConfig?.renderer ?? 'auto'
   })
 }
 
@@ -359,7 +361,8 @@ watch(udpHost, () => {
     sourceHost: props.udpConfig?.sourceHost ?? DEFAULT_UDP_CONFIG.sourceHost,
     port: udpPort.value,
     bufferSize: props.udpConfig?.bufferSize ?? DEFAULT_UDP_CONFIG.bufferSize,
-    codec: udpCodec.value
+    codec: udpCodec.value,
+    renderer: props.udpConfig?.renderer ?? 'auto'
   })
   syncUdpConfigToStore()
 })
@@ -369,7 +372,8 @@ watch(udpPort, () => {
     sourceHost: props.udpConfig?.sourceHost ?? DEFAULT_UDP_CONFIG.sourceHost,
     port: udpPort.value,
     bufferSize: props.udpConfig?.bufferSize ?? DEFAULT_UDP_CONFIG.bufferSize,
-    codec: udpCodec.value
+    codec: udpCodec.value,
+    renderer: props.udpConfig?.renderer ?? 'auto'
   })
   syncUdpConfigToStore()
 })
@@ -379,7 +383,8 @@ watch(udpCodec, () => {
     sourceHost: props.udpConfig?.sourceHost ?? DEFAULT_UDP_CONFIG.sourceHost,
     port: udpPort.value,
     bufferSize: props.udpConfig?.bufferSize ?? DEFAULT_UDP_CONFIG.bufferSize,
-    codec: udpCodec.value
+    codec: udpCodec.value,
+    renderer: props.udpConfig?.renderer ?? 'auto'
   })
   syncUdpConfigToStore()
 })
