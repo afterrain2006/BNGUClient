@@ -7,7 +7,7 @@ const store = useDashboardStore()
 const { cameraStatus, mqttStatus, udpStats, videoSource } = storeToRefs(store)
 const cameraStatusClass = computed(() => store.cameraStatusClass)
 const mqttStatusText = computed(() => ({
-  connected: '已连接', connecting: '连接中', disconnected: '未连接', error: '连接异常'
+  connected: '已连接', connecting: '连接中', reconnecting: '重连中', disconnected: '未连接', error: '连接异常'
 })[mqttStatus.value])
 const mqttStatusClass = computed(() => mqttStatus.value === 'connected'
   ? 'status-active' : mqttStatus.value === 'error' ? 'status-error' : 'status-warning')

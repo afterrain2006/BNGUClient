@@ -1,31 +1,133 @@
 <template>
   <div class="robo-mode-settings">
-    <!-- 机器人型号选择 -->
-    <div class="setting-section">
-      <div class="section-header">
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-        >
-          <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
-          <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
-        </svg>
-        <span>机器人型号</span>
+    <!-- 1. 操控位置（实际连接与操控身份） -->
+    <div class="setting-section operator-position-section">
+      <div class="section-header-row">
+        <div class="section-header">
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+          >
+            <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
+            <path d="M2 17l10 5 10-5"></path>
+            <path d="M2 12l10 5 10-5"></path>
+          </svg>
+          <span>操控位置</span>
+        </div>
+        <span class="rule-pill">{{ activeRule.label }}</span>
+      </div>
+
+      <!-- 第一步：选择红方或蓝方 -->
+      <div class="performance-group">
+        <label class="group-label">1. 选择阵营</label>
+        <div class="team-buttons">
+          <button
+            type="button"
+            class="team-btn red"
+            :class="{ active: currentTeam === 'red' }"
+            @click="handleSelectTeam('red')"
+          >
+            红方 (Red)
+          </button>
+          <button
+            type="button"
+            class="team-btn blue"
+            :class="{ active: currentTeam === 'blue' }"
+            @click="handleSelectTeam('blue')"
+          >
+            蓝方 (Blue)
+          </button>
+        </div>
+      </div>
+
+      <!-- 第二步：选择当前规则支持的岗位 -->
+      <div class="performance-group">
+        <label class="group-label">2. 选择操控岗位（{{ activeRule.label }}）</label>
+        <div class="role-grid">
+          <button
+            v-for="slot in activeRule.operatorRoleSlots"
+            :key="slot.roleKey"
+            type="button"
+            class="role-btn"
+            :class="{
+              active:
+                activeOperatorPosition?.team === currentTeam &&
+                activeOperatorPosition?.roleKey === slot.roleKey,
+              disabled: !slot.connectable
+            }"
+            :disabled="!slot.connectable"
+            :title="slot.pendingReason || slot.roleLabel"
+            @click="handleSelectRole(slot.roleKey)"
+          >
+            <div class="role-btn-main">
+              <span class="role-name">{{ slot.roleLabel }}</span>
+              <span v-if="slot.connectable" class="role-id">
+                ID {{ currentTeam === 'red' ? slot.redRobotId : slot.blueRobotId }}
+              </span>
+              <span v-else class="role-pending-badge">待验证</span>
+            </div>
+            <span v-if="slot.pendingReason" class="role-pending-desc">
+              {{ slot.pendingReason }}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 操控位置状态与自动映射的机器人 ID -->
+      <div v-if="activeOperatorPosition" class="position-summary ok">
+        <div class="summary-row">
+          <span class="summary-label">已选操控位置：</span>
+          <strong class="summary-value">{{ activeOperatorPosition.displayLabel }}</strong>
+        </div>
+        <div class="summary-row">
+          <span class="summary-label">连接机器人 ID (Client ID)：</span>
+          <code class="summary-code">{{ activeOperatorPosition.clientId }}</code>
+          <span class="summary-tag">自动填写</span>
+        </div>
+      </div>
+      <div v-else class="position-summary warning">
+        <span>
+          尚未选择有效操控位置：请先选红方或蓝方，再点击上方岗位，系统将按官方协议自动填写连接机器人 ID。
+        </span>
+      </div>
+    </div>
+
+    <!-- 2. 查看机器人（独立于操控位置） -->
+    <div class="setting-section view-robot-section">
+      <div class="section-header-row">
+        <div class="section-header">
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+          >
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+          <span>查看机器人</span>
+        </div>
+        <span class="independent-tag">独立于操控位置</span>
       </div>
       <div class="robot-selector">
         <select v-model="selectedRobotType" class="robot-select">
-          <option v-for="robot in robotOptions" :key="robot.value" :value="robot.value">
+          <option v-for="robot in effectiveViewRobotOptions" :key="robot.value" :value="robot.value">
             {{ robot.label }}
           </option>
         </select>
       </div>
+      <div class="view-robot-hint">
+        切换「查看机器人」仅改变界面状态查看对象，不会改变实际连接和操控的机器人。
+      </div>
     </div>
 
-    <!-- 性能模式选择 (仅英雄/步兵显示) -->
+    <!-- 3. 性能模式选择 -->
     <div v-if="showPerformanceSettings" class="setting-section performance-section">
       <div class="section-header">
         <svg
@@ -38,17 +140,25 @@
         >
           <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
         </svg>
-        <span>性能模式</span>
+        <span>性能模式（{{ activeRule.label }}）</span>
       </div>
 
-      <!-- 英雄: 整车模式选择 -->
-      <template v-if="isHero">
+      <!-- RMUC 2027 1号重装性能指令待验证提示 -->
+      <template v-if="isRm2027 && isHeavy">
+        <div class="pending-command-notice">
+          RMUC 2027 1 号重装的性能体系与哨兵控制模式在官方选手端的操作权限待实机核实，当前禁用发送入口。
+        </div>
+      </template>
+
+      <!-- RMUC 2026 英雄: 整车模式选择 -->
+      <template v-else-if="!isRm2027 && isHero">
         <div class="performance-group">
           <label class="group-label">整车模式</label>
           <div class="mode-buttons hero-mode-buttons">
             <button
               v-for="mode in heroModes"
               :key="mode.value"
+              type="button"
               class="mode-btn hero-btn"
               :class="{ active: performanceSelection.shooter === mode.value }"
               @click="setHeroMode(mode.value)"
@@ -59,6 +169,11 @@
           </div>
           <div class="mode-hint">整车模式将同步设置发射和底盘系统</div>
         </div>
+
+        <button type="button" class="send-btn" :disabled="isSending" @click="sendPerformanceCommand">
+          <span v-if="isSending" class="loading-spinner"></span>
+          {{ isSending ? '发送中...' : '发送指令' }}
+        </button>
       </template>
 
       <!-- 步兵: 分离的发射/底盘选择 -->
@@ -70,6 +185,7 @@
             <button
               v-for="mode in shooterModes"
               :key="mode.value"
+              type="button"
               class="mode-btn"
               :class="{ active: performanceSelection.shooter === mode.value }"
               @click="setShooterMode(mode.value)"
@@ -86,6 +202,7 @@
             <button
               v-for="mode in chassisModes"
               :key="mode.value"
+              type="button"
               class="mode-btn"
               :class="{ active: performanceSelection.chassis === mode.value }"
               @click="setChassisMode(mode.value)"
@@ -94,31 +211,36 @@
             </button>
           </div>
         </div>
-      </template>
 
-      <!-- 发送按钮 -->
-      <button class="send-btn" :disabled="isSending" @click="sendPerformanceCommand">
-        <svg
-          v-if="!isSending"
-          width="14"
-          height="14"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-        >
-          <line x1="22" y1="2" x2="11" y2="13"></line>
-          <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
-        </svg>
-        <span v-if="isSending" class="loading-spinner"></span>
-        {{ isSending ? '发送中...' : '发送指令' }}
-      </button>
+        <!-- 发送按钮 -->
+        <button type="button" class="send-btn" :disabled="isSending" @click="sendPerformanceCommand">
+          <svg
+            v-if="!isSending"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+          >
+            <line x1="22" y1="2" x2="11" y2="13"></line>
+            <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+          </svg>
+          <span v-if="isSending" class="loading-spinner"></span>
+          {{ isSending ? '发送中...' : '发送指令' }}
+        </button>
+      </template>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
+import type { Team } from '@core/models/match/MatchState'
+import {
+  competitionRuleManager,
+  type OperatorPositionRecord
+} from '@/app/competitionRules'
 
 // ==================== Props ====================
 interface Props {
@@ -135,11 +257,47 @@ const props = withDefaults(defineProps<Props>(), {
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void
   (e: 'robot-change', value: string): void
+  (e: 'operator-position-change', position: OperatorPositionRecord): void
 }>()
 
-// ==================== 状态 ====================
+// ==================== 规则与操控位置状态 ====================
+const activeRule = computed(() => competitionRuleManager.activeRule.value)
+const isRm2027 = computed(() => activeRule.value.id === 'rm2027')
+const activeOperatorPosition = computed(() => competitionRuleManager.activeOperatorPosition.value)
+const currentTeam = computed<Team>(() =>
+  activeOperatorPosition.value?.team ?? competitionRuleManager.activeDraftTeam.value
+)
+
+const handleSelectTeam = (team: Team): void => {
+  competitionRuleManager.setDraftTeam(team)
+  if (activeOperatorPosition.value && activeOperatorPosition.value.team !== team) {
+    const updated = competitionRuleManager.selectOperatorPosition(
+      team,
+      activeOperatorPosition.value.roleKey
+    )
+    emit('operator-position-change', updated)
+  }
+}
+
+const handleSelectRole = (roleKey: string): void => {
+  const updated = competitionRuleManager.selectOperatorPosition(currentTeam.value, roleKey)
+  emit('operator-position-change', updated)
+}
+
+// ==================== 查看机器人状态（独立于操控位置） ====================
 const selectedRobotType = ref(props.modelValue)
 const isSending = ref(false)
+
+const effectiveViewRobotOptions = computed<Array<{ value: string; label: string }>>(() => {
+  const ruleRobots = activeRule.value.viewableRobots.map(item => ({
+    value: item.name,
+    label: `${item.name} (ID ${item.id})`
+  }))
+  if (ruleRobots.length > 0) {
+    return ruleRobots
+  }
+  return props.robotOptions
+})
 
 const performanceSelection = ref({
   shooter: 1, // 默认冷却优先
@@ -147,24 +305,29 @@ const performanceSelection = ref({
 })
 
 // ==================== 计算属性 ====================
-/** 是否显示性能设置 (仅英雄/步兵) */
+const operatorOrViewedType = computed(() => {
+  if (activeOperatorPosition.value) {
+    return activeOperatorPosition.value.robotType
+  }
+  const robotName = selectedRobotType.value.toLowerCase()
+  if (robotName.includes('重装') || robotName.includes('heavy')) return 'heavy'
+  if (robotName.includes('英雄') || robotName.includes('hero')) return 'hero'
+  if (robotName.includes('步兵') || robotName.includes('infantry')) return 'infantry'
+  return ''
+})
+
+const isHeavy = computed(() => operatorOrViewedType.value === 'heavy')
+const isHero = computed(() => operatorOrViewedType.value === 'hero')
+const isInfantry = computed(() => operatorOrViewedType.value === 'infantry')
+
 const showPerformanceSettings = computed(() => {
-  const robotName = selectedRobotType.value.toLowerCase()
-  return (
-    robotName.includes('英雄') ||
-    robotName.includes('步兵') ||
-    robotName.includes('hero') ||
-    robotName.includes('infantry')
-  )
+  if (isRm2027.value) {
+    return isInfantry.value || isHeavy.value
+  }
+  return isHero.value || isInfantry.value
 })
 
-/** 是否是英雄机器人 */
-const isHero = computed(() => {
-  const robotName = selectedRobotType.value.toLowerCase()
-  return robotName.includes('英雄') || robotName.includes('hero')
-})
-
-/** 英雄整车模式选项 (近战/远程) */
+/** 2026 英雄整车模式选项 (近战/远程) */
 const heroModes = computed(() => [
   { value: 3, label: '近战优先', icon: '⚔️' },
   { value: 4, label: '远程优先', icon: '🎯' }
@@ -183,29 +346,45 @@ const chassisModes = computed(() => [
 ])
 
 // ==================== 监听 ====================
+watch(
+  effectiveViewRobotOptions,
+  (options) => {
+    if (options.length === 0) return
+    if (!options.some(opt => opt.value === selectedRobotType.value)) {
+      selectedRobotType.value = options[0].value
+    }
+  },
+  { immediate: true }
+)
+
 watch(selectedRobotType, (newValue) => {
+  if (!newValue) return
   emit('update:modelValue', newValue)
   emit('robot-change', newValue)
-
-  // 重置性能选择为默认值
-  if (isHero.value) {
-    performanceSelection.value = { shooter: 3, chassis: 3 }
-  } else {
-    performanceSelection.value = { shooter: 1, chassis: 1 }
-  }
 })
+
+watch(
+  [isRm2027, isHero],
+  () => {
+    if (!isRm2027.value && isHero.value) {
+      performanceSelection.value = { shooter: 3, chassis: 3 }
+    } else {
+      performanceSelection.value = { shooter: 1, chassis: 1 }
+    }
+  },
+  { immediate: true }
+)
 
 watch(
   () => props.modelValue,
   (newValue) => {
-    if (newValue !== selectedRobotType.value) {
+    if (newValue && newValue !== selectedRobotType.value) {
       selectedRobotType.value = newValue
     }
   }
 )
 
 // ==================== 方法 ====================
-/** 设置英雄整车模式 (同步发射和底盘) */
 const setHeroMode = (mode: number): void => {
   performanceSelection.value.shooter = mode
   performanceSelection.value.chassis = mode
@@ -221,11 +400,11 @@ const setChassisMode = (mode: number): void => {
 
 const sendPerformanceCommand = async (): Promise<void> => {
   if (isSending.value) return
+  if (isRm2027.value && isHeavy.value) return
 
   isSending.value = true
 
   try {
-    // 通过 MQTT 发送 RobotPerformanceSelectionCommand
     console.log('[RoboModeSettings] 发送性能指令:', performanceSelection.value)
 
     if (window.api?.mqtt?.publish) {
@@ -253,8 +432,8 @@ const sendPerformanceCommand = async (): Promise<void> => {
 .robo-mode-settings {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 12px;
+  gap: 14px;
+  padding: 14px;
   background: rgba(0, 0, 0, 0.3);
   border-radius: 8px;
   border: 1px solid rgba(255, 255, 255, 0.08);
@@ -263,6 +442,19 @@ const sendPerformanceCommand = async (): Promise<void> => {
 .setting-section {
   display: flex;
   flex-direction: column;
+  gap: 10px;
+}
+
+.view-robot-section,
+.performance-section {
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.section-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
 }
 
@@ -271,12 +463,183 @@ const sendPerformanceCommand = async (): Promise<void> => {
   align-items: center;
   gap: 6px;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   color: #e2e8f0;
 }
 
 .section-header svg {
   color: #60a5fa;
+}
+
+.rule-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.2);
+  color: #93c5fd;
+  border: 1px solid rgba(59, 130, 246, 0.35);
+}
+
+.independent-tag {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #94a3b8;
+}
+
+.team-buttons {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.team-btn {
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.35);
+  color: #cbd5e1;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.team-btn.red.active {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: #f87171;
+  color: #fecaca;
+}
+
+.team-btn.blue.active {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: #60a5fa;
+  color: #bfdbfe;
+}
+
+.role-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 8px;
+}
+
+.role-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(0, 0, 0, 0.35);
+  color: #e2e8f0;
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.2s;
+}
+
+.role-btn:hover:not(:disabled) {
+  border-color: rgba(96, 165, 250, 0.45);
+  background: rgba(96, 165, 250, 0.08);
+}
+
+.role-btn.active {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: #60a5fa;
+  box-shadow: 0 0 0 1px rgba(96, 165, 250, 0.25);
+}
+
+.role-btn.disabled,
+.role-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  border-style: dashed;
+}
+
+.role-btn-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 6px;
+}
+
+.role-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.role-id {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #cbd5e1;
+}
+
+.role-pending-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
+}
+
+.role-pending-desc {
+  font-size: 11px;
+  color: #94a3b8;
+  line-height: 1.35;
+}
+
+.position-summary {
+  padding: 10px 12px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.position-summary.ok {
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  color: #a7f3d0;
+}
+
+.position-summary.warning {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fde68a;
+}
+
+.summary-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.summary-label {
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.summary-value {
+  color: #fff;
+}
+
+.summary-code {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.35);
+  color: #6ee7b7;
+  font-family: monospace;
+}
+
+.summary-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.2);
+  color: #6ee7b7;
 }
 
 .robot-selector {
@@ -310,9 +673,19 @@ const sendPerformanceCommand = async (): Promise<void> => {
   color: #e2e8f0;
 }
 
-.performance-section {
-  padding-top: 12px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+.view-robot-hint {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.pending-command-notice {
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  color: #fde68a;
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .performance-group {
@@ -357,7 +730,6 @@ const sendPerformanceCommand = async (): Promise<void> => {
   font-weight: 500;
 }
 
-/* 英雄整车模式按钮样式 */
 .hero-mode-buttons {
   gap: 10px;
 }

@@ -1,8 +1,12 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
 import { useTelemetryView } from '@/telemetry/useTelemetryView'
+import { competitionRuleManager } from '@/app/competitionRules'
 
 const telemetry = useTelemetryView()
+const isCommandEnabled = computed(() =>
+  competitionRuleManager.isActiveRuleCommandEnabled('CommonCommand')
+)
 
 const emit = defineEmits<{
   (e: 'purchase', amount: number): void
@@ -30,6 +34,7 @@ const currentRobot = computed(() => {
 
 // 是否可以远程补弹
 const canRemoteAmmo = computed(() => {
+  if (!isCommandEnabled.value) return false
   return currentRobot.value?.canRemoteAmmo ?? false
 })
 
@@ -129,7 +134,10 @@ function closeMenu(): void {
 
         <!-- 操作提示 -->
         <div class="purchase-hint">
-          <span v-if="!canRemoteAmmo" class="hint-warning"> ⚠ 当前无法使用远程补弹 </span>
+          <span v-if="!isCommandEnabled" class="hint-warning">
+            ⚠ RMUC 2027 下远程补弹指令权限待实机核实，当前禁用入口
+          </span>
+          <span v-else-if="!canRemoteAmmo" class="hint-warning"> ⚠ 当前无法使用远程补弹 </span>
           <span v-else-if="selectedAmount">
             双击确认购买 <strong>{{ selectedAmount }}</strong> 发弹丸 ({{
               selectedAmount * ammoPrice

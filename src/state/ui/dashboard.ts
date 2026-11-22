@@ -107,7 +107,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
   const udpStats = ref<UdpStats>({ ...DEFAULT_UDP_STATS })
 
   // ==================== MQTT 状态 ====================
-  const mqttStatus = ref<'disconnected' | 'connecting' | 'connected' | 'error'>('disconnected')
+  const mqttStatus = ref<'disconnected' | 'connecting' | 'reconnecting' | 'connected' | 'error'>('disconnected')
   const mqttMessages = ref<MqttMessage[]>([])
   const mqttStats = ref<MqttStats>({ ...DEFAULT_MQTT_STATS })
   const useLocalBroker = ref(false)
@@ -274,7 +274,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
   /**
    * 设置 MQTT 状态
    */
-  function setMqttStatus(status: 'disconnected' | 'connecting' | 'connected' | 'error'): void {
+  function setMqttStatus(status: 'disconnected' | 'connecting' | 'reconnecting' | 'connected' | 'error'): void {
     mqttStatus.value = status
     globalState.value.mqttStatus = status
   }

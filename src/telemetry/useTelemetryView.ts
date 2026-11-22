@@ -12,7 +12,29 @@ import type { RobotState } from '@core/models/robot/RobotState'
 const stages = ['not-started', 'preparation', 'self-check', 'countdown', 'fighting', 'settlement']
 const buffKinds = ['unknown', 'attack', 'defense', 'cooling', 'power', 'healing', 'ammo', 'terrain']
 const penaltyKinds = ['unknown', 'yellow-card', 'both-yellow-cards', 'red-card', 'over-power', 'over-heat', 'over-fire-rate']
-const eventKinds = ['unknown', 'kill', 'outpost-destroyed', 'rune-arms', 'rune-activated', 'ally-hero-snipe-damage', 'enemy-hero-snipe-damage', 'enemy-air-support', 'enemy-air-support-countered', 'dart-hit', 'dart-gate-open', 'base-attacked', 'outpost-stopped', 'base-armor-open', 'assembly-forced-exit', 'assembly-result']
+const eventKinds = [
+  'unknown',
+  'kill',
+  'outpost-destroyed',
+  'rune-arms',
+  'rune-activated',
+  'ally-hero-snipe-damage',
+  'enemy-hero-snipe-damage',
+  'enemy-air-support',
+  'enemy-air-support-countered',
+  'dart-hit',
+  'dart-gate-open',
+  'base-attacked',
+  'outpost-stopped',
+  'base-armor-open',
+  'assembly-forced-exit',
+  'assembly-result',
+  'red-outpost-zone-control-changed',
+  'blue-outpost-zone-control-changed',
+  'red-base-zone-control-changed',
+  'blue-base-zone-control-changed',
+  'modular-42mm-installed'
+]
 export enum CurrentStage { NOT_STARTED = 0, PREPARATION = 1, SELF_CHECK = 2, COUNTDOWN_5S = 3, FIGHTING = 4, SETTLEMENT = 5 }
 export enum BuffType { ATTACK_BOOST = 1, DEFENSE_BOOST = 2, HEAT_COOLING_BOOST = 3, CHASSIS_POWER_BOOST = 4, HEALTH_REGEN = 5, EXCHANGEABLE_AMMO = 6, TERRAIN_CROSSING = 7 }
 export enum PenaltyType { YELLOW_CARD = 1, BOTH_YELLOW_CARDS = 2, RED_CARD = 3, OVER_POWER = 4, OVER_HEAT = 5, OVER_FIRE_RATE = 6 }
@@ -58,8 +80,40 @@ export function useTelemetryView() {
     currentRobotId: computed(() => selection.selectedRobotId),
     currentRobotType: computed(() => selection.selectedRobotName),
     allRobots, redRobotList, blueRobotList, redRobots, blueRobots, getRobot,
-    gameStatus: computed(() => ({ ...match.state.status, currentStage: stages.indexOf(match.state.status.stage ?? 'unknown'), stageCountdownSec: match.state.status.countdownSeconds ?? 0, stageElapsedSec: match.state.status.elapsedSeconds ?? 0, isPaused: match.state.status.paused ?? false })),
-    globalUnitStatus: computed(() => ({ ...ally.value, baseStatus: ['invincible', 'armor-closed', 'armor-open'].indexOf(ally.value.baseState ?? 'unknown'), outpostStatus: ['invincible', 'rotating', 'stopped', 'destroyed', 'rebuildable', 'rebuilding'].indexOf(ally.value.outpostState ?? 'unknown'), enemyBaseHealth: enemy.value.baseHealth, enemyOutpostHealth: enemy.value.outpostHealth, robotHealth: allRobots.value.map(robot => robot.currentHealth), robotBullets: ally.value.projectileAllowances ?? [], totalDamageRed: match.state.teams.red.totalDamage, totalDamageBlue: match.state.teams.blue.totalDamage })),
+    gameStatus: computed(() => ({
+      ...match.state.status,
+      currentStage: stages.indexOf(match.state.status.stage ?? 'unknown'),
+      stageCountdownSec: match.state.status.countdownSeconds ?? 0,
+      stageElapsedSec: match.state.status.elapsedSeconds ?? 0,
+      isPaused: match.state.status.paused ?? false
+    })),
+    globalUnitStatus: computed(() => ({
+      ...ally.value,
+      baseStatus: ['invincible', 'armor-closed', 'armor-open'].indexOf(ally.value.baseState ?? 'unknown'),
+      outpostStatus: ['invincible', 'rotating', 'stopped', 'destroyed', 'rebuildable', 'rebuilding'].indexOf(ally.value.outpostState ?? 'unknown'),
+      baseZoneControl: ally.value.baseZoneControl,
+      enemyBaseZoneControl: enemy.value.baseZoneControl,
+      outpostZoneControl: ally.value.outpostZoneControl,
+      enemyOutpostZoneControl: enemy.value.outpostZoneControl,
+      enemyBaseHealth: enemy.value.baseHealth,
+      enemyOutpostHealth: enemy.value.outpostHealth,
+      redBaseHealth: match.state.teams.red.baseHealth,
+      blueBaseHealth: match.state.teams.blue.baseHealth,
+      redBaseZoneControl: match.state.teams.red.baseZoneControl,
+      blueBaseZoneControl: match.state.teams.blue.baseZoneControl,
+      redOutpostHealth: match.state.teams.red.outpostHealth,
+      blueOutpostHealth: match.state.teams.blue.outpostHealth,
+      redOutpostZoneControl: match.state.teams.red.outpostZoneControl,
+      blueOutpostZoneControl: match.state.teams.blue.outpostZoneControl,
+      robotHealth: allRobots.value.map(robot => robot.currentHealth),
+      robotBullets: ally.value.projectileAllowances ?? [],
+      totalDamageRed: match.state.teams.red.totalDamage,
+      totalDamageBlue: match.state.teams.blue.totalDamage,
+      controlDegreeAlly: ally.value.controlDegree,
+      controlDegreeEnemy: enemy.value.controlDegree,
+      controlDegreeRed: match.state.teams.red.controlDegree,
+      controlDegreeBlue: match.state.teams.blue.controlDegree
+    })),
     logisticsStatus: computed(() => ally.value),
     specialMechanisms: computed(() => ({ mechanismId: match.state.mechanisms.map(mechanism => mechanism.kind === 'unknown' ? 0 : mechanism.kind === `${connection.perspectiveTeam}-fortress-occupied` ? 1 : 2), mechanismTimeSec: match.state.mechanisms.map(mechanism => mechanism.remainingSeconds) })),
     activeBuffs, activePenalties, penaltyInfo: computed(() => activePenalties.value.values().next().value ?? null),
@@ -68,7 +122,7 @@ export function useTelemetryView() {
     getRobotInjuryStat: (id: number) => robots.getRobot(id)?.injury,
     getRobotRespawnStatus: (id: number) => robots.getRobot(id)?.respawn,
     customData: computed(() => custom.data),
-    sentinelStatus: computed(() => selected.value?.systems.sentry ? { postureId: ['unknown', 'attack', 'defense', 'move'].indexOf(selected.value.systems.sentry.posture ?? 'unknown'), isWeakened: selected.value.systems.sentry.weakened } : null),
+    sentinelStatus: computed(() => selected.value?.systems.sentry ? { postureId: ['unknown', 'attack', 'defense', 'move'].indexOf(selected.value.systems.sentry.posture ?? 'unknown'), isWeakened: selected.value.systems.sentry.weakened, isPowered: selected.value.systems.sentry.powered } : null),
     runeStatus: computed(() => ({ ...match.state.rune, runeStatus: ['unknown', 'inactive', 'activating', 'active'].indexOf(match.state.rune.state ?? 'unknown') })),
     airSupportStatus: computed(() => ({ airsupportStatus: ['idle', 'active', 'locked'].indexOf(selected.value?.systems.airSupport?.state ?? 'unknown'), leftTime: selected.value?.systems.airSupport?.remainingSeconds, costCoins: selected.value?.systems.airSupport?.cost })),
     radarDetections: computed(() => match.state.radar.map(target => ({ targetRobotId: target.robotId, targetPosX: target.x, targetPosY: target.y, isHighLight: target.highlighted ? target.positioningOffline ? 2 : 1 : 0 }))),

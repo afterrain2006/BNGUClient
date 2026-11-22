@@ -4,6 +4,8 @@
 
 # 车辆类型到自定义数据协议的映射
 robotTypes:
+  heavy:
+    customDataProto: 'resources/CustomByteBlockConfigs/hero.proto'
   hero:
     customDataProto: 'resources/CustomByteBlockConfigs/hero.proto'
   infantry:
@@ -24,6 +26,8 @@ robotTypes:
 # 唯一ID规则：红队 1-99，蓝队 101-199
 # ID 由用户预先与服务器协商确定，服务器返回的 ID 必须与本地配置匹配
 robotMappings:
+  '红方1号重装': { type: 'heavy', team: 'red', number: 1, id: 1 }
+  '蓝方1号重装': { type: 'heavy', team: 'blue', number: 1, id: 101 }
   '红方1号英雄': { type: 'hero', team: 'red', number: 1, id: 1 }
   '蓝方1号英雄': { type: 'hero', team: 'blue', number: 1, id: 101 }
   '红方3号步兵': { type: 'infantry', team: 'red', number: 3, id: 3 }

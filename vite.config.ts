@@ -47,7 +47,9 @@ export default defineConfig(async () => ({
           if (
             normalizedId.endsWith('/src/desktop/api.ts') ||
             normalizedId.includes('/rules/rm2026/') ||
-            normalizedId.endsWith('/rules/rm2026/generated/mqtt-proto.json')
+            normalizedId.includes('/rules/rm2027/') ||
+            normalizedId.endsWith('/rules/rm2026/generated/mqtt-proto.json') ||
+            normalizedId.endsWith('/rules/rm2027/generated/mqtt-proto.json')
           ) {
             return 'mqtt-runtime'
           }

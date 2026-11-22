@@ -47,6 +47,8 @@ import { useHudTemplatesStore } from '@/state/ui/hud-templates'
 import { useTelemetryView } from '@/telemetry/useTelemetryView'
 import { useRobotSelectionStore } from '@/state/ui/robotSelectionStore'
 import { useConnectionStore } from '@/state/telemetry/connectionStore'
+import { competitionRuleManager } from '@/app/competitionRules'
+import { mqttSessionController } from '@/app/rm2026RuleLifecycle'
 import { panelRegistry } from '@/state/ui/panels' // 面板注册表，用于获取实时位置
 
 // 导入类型和常量
@@ -68,6 +70,15 @@ const store = useDashboardStore()
 const telemetry = useTelemetryView()
 const robotSelection = useRobotSelectionStore()
 const connectionStore = useConnectionStore()
+const activeRule = computed(() => competitionRuleManager.activeRule.value)
+const activeOperatorPosition = computed(() => competitionRuleManager.activeOperatorPosition.value)
+const mqttRuleSwitchNotice = computed({
+  get: () => mqttSessionController.state.switchNotice,
+  set: (val: string) => {
+    mqttSessionController.state.switchNotice = val
+  }
+})
+const mqttTeardownInProgress = computed(() => mqttSessionController.state.teardownInProgress)
 
 // 使用 storeToRefs 解构响应式状态（保持 ref 特性）
 const {
@@ -126,21 +137,18 @@ const mqttConfig = computed({
 
 // 网络配置（本地保留，不在 store 中）
 const ipAddress = ref('127.0.0.1')
-const mqttNeedsManualReconnect = ref(false)
+const mqttNeedsManualReconnect = computed({
+  get: () => mqttSessionController.state.needsManualReconnect,
+  set: (val: boolean) => {
+    mqttSessionController.state.needsManualReconnect = val
+  }
+})
 let mqttAutoConnectAttempted = false
 const mqttActiveClientId = ref<string | null>(null)
 
-function isMqttActive(): boolean {
-  return mqttStatus.value === 'connected' || mqttStatus.value === 'connecting'
-}
-
 function markMqttEndpointChanged(reason: string): void {
-  mqttNeedsManualReconnect.value = true
   console.log(`[MQTT] Endpoint changed (${reason}); manual reconnect required`)
-
-  if (isMqttActive()) {
-    void disconnectMqtt()
-  }
+  mqttSessionController.markEndpointChanged(reason)
 }
 
 function parseBrokerUrlParts(brokerUrl: string): { scheme: string; host: string; port: number } {
@@ -238,8 +246,23 @@ const robotConfig = ref<RobotConfigFile | null>(null)
 const currentRobotConfig = ref<RobotConfigResult | null>(null)
 
 function getMqttClientIdForConnection(): string | undefined {
-  return mqttConfig.value.clientId.trim() || undefined
+  const posClientId = activeOperatorPosition.value?.clientId
+  const rawClientId = posClientId ?? mqttConfig.value.clientId.trim()
+  if (!rawClientId) return undefined
+  return activeRule.value.parseClientId(rawClientId) !== null ? rawClientId : undefined
 }
+
+watch(
+  [activeRule, activeOperatorPosition],
+  ([rule, position]) => {
+    mqttConfig.value = {
+      ...mqttConfig.value,
+      clientId: position?.clientId ?? '',
+      topics: [...rule.defaultMqttConfig.topics]
+    }
+  },
+  { immediate: true }
+)
 // --- 结束 ---
 
 // 准星配置（本地保留，UI 特定配置）
@@ -332,8 +355,15 @@ const isMouseCaptured = ref(false)
 const controlArmed = ref(false)
 const roboControlRef = ref<InstanceType<typeof RoboControl> | null>(null)
 
+function armControl(): void {
+  controlArmed.value = mqttSessionController.armControl()
+}
+
 function releaseControl(): void {
   controlArmed.value = false
+  if (mqttSessionController.state.controlArmed) {
+    mqttSessionController.releaseControl()
+  }
   roboControlRef.value?.exitCapture()
 }
 
@@ -543,6 +573,21 @@ const stopControlConnectionWatch = watch(
   ([connected, clientId]) => controlOutput.sender.setConnection(connected ? clientId : null),
   { immediate: true, flush: 'sync' }
 )
+
+const stopSessionConnectionSub = mqttSessionController.onConnectionStateChange((snapshot) => {
+  mqttStatus.value = snapshot.status
+  mqttActiveClientId.value = snapshot.connected ? snapshot.activeClientId : null
+})
+
+const stopSessionInvalidateSub = mqttSessionController.onInvalidateSessionData(() => {
+  store.clearMqttMessages()
+})
+
+const stopSessionReleaseControlSub = mqttSessionController.onReleaseControl(() => {
+  controlArmed.value = false
+  roboControlRef.value?.exitCapture()
+  controlOutput.sender.setConnection(null)
+})
 
 // 视频状态（本地 DOM 引用）
 const videoEl = ref<HTMLVideoElement | null>(null)
@@ -1541,7 +1586,7 @@ async function stopUdpStream(): Promise<void> {
 }
 
 /**
- * 连接 MQTT 服务器
+ * 连接 MQTT 服务器（通过统一会话控制器执行规则/位置校验、旧连接退出栅栏与会话授权）
  */
 async function connectMqtt(options: { auto?: boolean; reason?: string } = {}): Promise<void> {
   if (!window.api?.mqtt) {
@@ -1549,67 +1594,27 @@ async function connectMqtt(options: { auto?: boolean; reason?: string } = {}): P
     return
   }
 
-  if (options.auto && mqttNeedsManualReconnect.value) {
-    console.log('[MQTT] Auto connect skipped: endpoint changed and needs manual reconnect')
-    return
+  const brokerUrl = useLocalBroker.value
+    ? `mqtt://127.0.0.1:${localBrokerPort.value}`
+    : mqttConfig.value.brokerUrl
+
+  const clientId = getMqttClientIdForConnection() ?? ''
+  const ruleTopics = [...activeRule.value.defaultMqttConfig.topics]
+  mqttConfig.value = {
+    ...mqttConfig.value,
+    clientId,
+    topics: ruleTopics
   }
 
-  if (mqttStatus.value === 'connecting') {
-    return
-  }
-
-  try {
-    mqttStatus.value = 'connecting'
-
-    // 如果使用本地 Broker，自动使用本地地址
-    const brokerUrl = useLocalBroker.value
-      ? `mqtt://127.0.0.1:${localBrokerPort.value}`
-      : mqttConfig.value.brokerUrl
-
-    const clientId = getMqttClientIdForConnection()
-    if (!clientId || !/^\d+$/.test(clientId)) {
-      mqttStatus.value = 'error'
-      console.error('[MQTT] 请在连接设置中填写数字机器人 ID 作为 Client ID')
-      return
-    }
-
-    console.log('[MQTT] 正在连接:', brokerUrl, `clientId=${clientId}`)
-
-    // 解析 brokerUrl 为 host + port
-    const urlMatch = brokerUrl.match(/^mqtts?:\/\/([^:\/]+)(?::(\d+))?/)
-    const host = urlMatch ? urlMatch[1] : '127.0.0.1'
-    const port = urlMatch && urlMatch[2] ? parseInt(urlMatch[2]) : mqttConfig.value.port || 3333
-
-    // 将 Reactive Proxy 对象转换为纯对象（避免序列化错误）
-    const result = await window.api.mqtt.connect({
-      host,
-      port,
-      clientId,
+  await mqttSessionController.connect(
+    {
+      brokerUrl,
+      port: mqttConfig.value.port || 3333,
       username: mqttConfig.value.username || undefined,
-      password: mqttConfig.value.password || undefined,
-      topics: mqttConfig.value.topics || [],
-    })
-
-    const success = typeof result === 'boolean' ? result : Boolean(result?.success ?? result)
-    if (!success) {
-      mqttStatus.value = 'error'
-      mqttActiveClientId.value = null
-      console.error('[MQTT] 连接失败')
-      return
-    }
-
-    const status = await window.api.mqtt.getStatus()
-    mqttStatus.value = status.status as 'disconnected' | 'connecting' | 'connected' | 'error'
-    mqttActiveClientId.value = status.connected ? status.clientId ?? null : null
-    if (status.connected) {
-      mqttNeedsManualReconnect.value = false
-    }
-    console.log('[MQTT] 连接请求已确认:', status.status)
-  } catch (error) {
-    mqttStatus.value = 'error'
-    mqttActiveClientId.value = null
-    console.error('[MQTT] 连接错误:', error)
-  }
+      password: mqttConfig.value.password || undefined
+    },
+    options
+  )
 }
 
 /**
@@ -1619,15 +1624,7 @@ async function disconnectMqtt(): Promise<void> {
   if (!window.api?.mqtt) {
     return
   }
-
-  try {
-    await window.api.mqtt.disconnect()
-    mqttStatus.value = 'disconnected'
-    mqttActiveClientId.value = null
-    console.log('[MQTT] 已断开连接')
-  } catch (error) {
-    console.error('[MQTT] 断开失败:', error)
-  }
+  await mqttSessionController.disconnect('manual-disconnect')
 }
 
 function forceUnsupportedUdpCodecToMjpeg(reason: 'init' | 'select'): void {
@@ -2415,22 +2412,21 @@ onMounted(async () => {
     })
   }
 
-  // 监听 MQTT 状态变化
+  // 监听 MQTT 状态变化（统一交给会话控制器校验，防止旧会话迟到状态恢复联机）
   if (window.api?.mqtt?.onStatus) {
-    mqttStatusCleanup = window.api.mqtt.onStatus((data: { status: string; connected: boolean; clientId?: string | null }) => {
-      console.log('[MQTT] 状态变化:', data.status)
-      mqttStatus.value = data.status as 'disconnected' | 'connecting' | 'connected' | 'error'
-      mqttActiveClientId.value = data.connected ? data.clientId ?? null : null
-      // 同步到 MQTT Data Store
-    })
+    mqttStatusCleanup = window.api.mqtt.onStatus(
+      (data: { status: string; connected: boolean; reconnectAttempt?: number; clientId: string | null; revision: number }) => {
+        console.log('[MQTT] 状态变化:', data.status)
+        mqttSessionController.reconcileStatus(data)
+      }
+    )
   }
 
   // 获取 MQTT 初始状态
   if (window.api?.mqtt?.getStatus) {
     try {
       const status = await window.api.mqtt.getStatus()
-      mqttStatus.value = status.status as 'disconnected' | 'connecting' | 'connected' | 'error'
-      mqttActiveClientId.value = status.connected ? status.clientId ?? null : null
+      mqttSessionController.reconcileStatus(status)
     } catch (error) {
       console.warn('[Dashboard] 获取 MQTT 状态失败:', error)
     }
@@ -2511,6 +2507,9 @@ onUnmounted(() => {
   document.documentElement.classList.remove('native-video-active')
   window.removeEventListener('blur', releaseControl)
   stopControlConnectionWatch()
+  stopSessionConnectionSub()
+  stopSessionInvalidateSub()
+  stopSessionReleaseControlSub()
   controlOutput.sender.dispose()
   console.log('[Dashboard] 组件卸载中...')
 
@@ -3604,19 +3603,28 @@ watch(isAnyMenuOpen, open => { if (open) releaseControl() }, { flush: 'sync' })
                     <button
                       v-if="mqttStatus === 'disconnected' || mqttStatus === 'error'"
                       class="inline-action-btn"
+                      :disabled="mqttTeardownInProgress"
                       @click="() => connectMqtt()"
                     >
-                      连接
+                      {{ mqttTeardownInProgress ? '断开旧连接中...' : '连接' }}
                     </button>
-                    <button v-else class="inline-action-btn disconnect" @click="disconnectMqtt">
+                    <button
+                      v-else
+                      class="inline-action-btn disconnect"
+                      :disabled="mqttTeardownInProgress"
+                      @click="disconnectMqtt"
+                    >
                       断开
                     </button>
                   </div>
                   <span class="input-hint"
                     >本机默认填 mqtt://127.0.0.1:3333；连接其他电脑时替换其中的 IP。</span
                   >
-                  <span v-if="mqttNeedsManualReconnect" class="input-hint warning">
-                    IP 或端口已修改，请手动重新连接 MQTT
+                  <span v-if="mqttRuleSwitchNotice" class="input-hint warning">
+                    {{ mqttRuleSwitchNotice }}
+                  </span>
+                  <span v-else-if="mqttNeedsManualReconnect" class="input-hint warning">
+                    IP、端口、规则或操控位置已修改，请手动重新连接 MQTT
                   </span>
                 </div>
 
@@ -3634,21 +3642,40 @@ watch(isAnyMenuOpen, open => { if (open) releaseControl() }, { flush: 'sync' })
 
                 <div class="form-grid-2col">
                   <div class="form-item">
-                    <label for="mqtt-clientid">机器人编号（Client ID）</label>
-                    <input
-                      id="mqtt-clientid"
-                      v-model.trim="mqttConfig.clientId"
-                      type="text"
-                      inputmode="numeric"
-                      placeholder="例如 3 或 103"
-                    />
+                    <label for="mqtt-clientid">机器人编号（Client ID · 由操控位置自动填写）</label>
+                    <div class="input-with-button">
+                      <input
+                        id="mqtt-clientid"
+                        v-model.trim="mqttConfig.clientId"
+                        type="text"
+                        inputmode="numeric"
+                        readonly
+                        placeholder="请在「机器人」页选择操控位置"
+                      />
+                      <button
+                        type="button"
+                        class="inline-action-btn"
+                        @click="activeTab = 'robot'"
+                      >
+                        选位置
+                      </button>
+                    </div>
                     <span class="input-hint">
-                      填你要连接的机器人编号，例如红方3号填 3。当前连接：{{ mqttActiveClientId ?? '未连接' }}
+                      当前规则：{{ activeRule.label }} · 操控位置：{{
+                        activeOperatorPosition
+                          ? `${activeOperatorPosition.displayLabel} (ID ${activeOperatorPosition.clientId})`
+                          : '未选择（请点击“选位置”选择）'
+                      }}
+                      · 当前连接：{{ mqttActiveClientId ?? '未连接' }}
                     </span>
                     <span
-                      v-if="mqttStatus === 'connected' && mqttConfig.clientId.trim() !== mqttActiveClientId"
+                      v-if="!activeOperatorPosition"
                       class="input-hint warning"
-                    >Client ID 修改将在断开并重新连接后生效</span>
+                    >当前规则尚未设置有效操控位置，请先在「机器人」页选择阵营与岗位</span>
+                    <span
+                      v-else-if="mqttStatus === 'connected' && mqttConfig.clientId.trim() !== mqttActiveClientId"
+                      class="input-hint warning"
+                    >操控位置已更改，请手动重新连接生效</span>
                   </div>
                   <div class="form-item">
                     <label for="mqtt-username">用户名 (可选)</label>
@@ -3669,7 +3696,7 @@ watch(isAnyMenuOpen, open => { if (open) releaseControl() }, { flush: 'sync' })
                       class="status-badge mqtt-status"
                       :class="{
                         connected: mqttStatus === 'connected',
-                        connecting: mqttStatus === 'connecting',
+                        connecting: mqttStatus === 'connecting' || mqttStatus === 'reconnecting',
                         disconnected: mqttStatus === 'disconnected',
                         error: mqttStatus === 'error'
                       }"
@@ -3679,9 +3706,11 @@ watch(isAnyMenuOpen, open => { if (open) releaseControl() }, { flush: 'sync' })
                           ? '已连接'
                           : mqttStatus === 'connecting'
                             ? '连接中...'
-                            : mqttStatus === 'error'
-                              ? '连接错误'
-                              : '未连接'
+                            : mqttStatus === 'reconnecting'
+                              ? '自动重连中...'
+                              : mqttStatus === 'error'
+                                ? '连接错误'
+                                : '未连接'
                       }}
                     </span>
                   </div>
@@ -3731,12 +3760,16 @@ watch(isAnyMenuOpen, open => { if (open) releaseControl() }, { flush: 'sync' })
 
             <!-- 机器人标签页 -->
             <div v-show="activeTab === 'robot'" class="tab-panel">
-              <!-- 机器人模式设置组件 -->
+              <!-- 机器人模式与操控位置设置组件 -->
               <RoboModeSettings
                 v-model="selectedRobot"
                 :robot-options="robotOptions"
                 @robot-change="handleRobotChange"
               />
+
+              <div v-if="mqttRuleSwitchNotice" class="hint-text" style="margin-top: 12px; color: #fcd34d">
+                <span>{{ mqttRuleSwitchNotice }}</span>
+              </div>
 
               <div class="hint-text" style="margin-top: 12px">
                 <svg
@@ -3751,7 +3784,7 @@ watch(isAnyMenuOpen, open => { if (open) releaseControl() }, { flush: 'sync' })
                   <line x1="12" y1="16" x2="12" y2="12"></line>
                   <line x1="12" y1="8" x2="12.01" y2="8"></line>
                 </svg>
-                选择的机器人类型将影响UI配色方案，性能模式仅英雄/步兵可用
+                「操控位置」决定实际连接和操控的机器人 ID；「查看机器人」仅改变界面查看对象，不会改变实际操控对象
               </div>
             </div>
 
@@ -4009,7 +4042,7 @@ watch(isAnyMenuOpen, open => { if (open) releaseControl() }, { flush: 'sync' })
     <!-- 机器人操控组件 -->
     <CockpitOverlay v-if="!props.customHudMode && !props.workbenchMode && !isHudInteractive && !isDrawingMode" :focus-mode="props.focusMode" />
     <div v-if="!props.interactionBlocked && !isAnyMenuOpen && !isHudInteractive && !isDrawingMode" class="cockpit-control" :class="{ captured: isMouseCaptured }">
-      <button :disabled="!connectionStore.connected || isMouseCaptured" @click="controlArmed = true">{{ isMouseCaptured ? '键鼠控制已启用' : '启用键鼠控制' }}</button>
+      <button :disabled="!connectionStore.connected || mqttTeardownInProgress || isMouseCaptured" @click="armControl">{{ isMouseCaptured ? '键鼠控制已启用' : '启用键鼠控制' }}</button>
       <span>{{ isMouseCaptured ? 'Esc 菜单 / 按住 Backspace 临时释放' : connectionStore.connected ? '返回视野后需手动启用' : '请先建立 MQTT 连接' }}</span>
     </div>
     <RoboControl

@@ -2,7 +2,7 @@
   <div class="mqtt-command-panel">
     <h4 class="section-title">
       <span class="icon">📡</span>
-      MQTT 指令发送
+      <span>MQTT 指令发送（{{ activeRule.label }}）</span>
     </h4>
 
     <!-- 指令类型选择 -->
@@ -10,10 +10,11 @@
       <button
         v-for="tab in commandTabs"
         :key="tab.id"
-        :class="['tab-btn', { active: activeTab === tab.id }]"
+        :class="['tab-btn', { active: activeTab === tab.id, disabled: !isTabEnabled(tab.commandType) }]"
         @click="activeTab = tab.id"
       >
         {{ tab.label }}
+        <span v-if="!isTabEnabled(tab.commandType)" class="tab-pending-tag">禁</span>
       </button>
     </div>
 
@@ -48,8 +49,8 @@
         <input
           v-model="remoteControlDataHex"
           type="text"
-          placeholder="十六进制字符串 (最多30字节)"
-          maxlength="60"
+          :placeholder="isRm2027 ? '十六进制字符串 (最多60字节)' : '十六进制字符串 (最多30字节)'"
+          :maxlength="isRm2027 ? 120 : 60"
         />
       </div>
       <button class="send-btn" @click="sendRemoteControl">发送遥控指令</button>
@@ -57,6 +58,9 @@
 
     <!-- MapClickInfoNotify - 地图点击标记 -->
     <div v-if="activeTab === 'map'" class="command-form">
+      <p v-if="isRm2027" class="hint warning-hint">
+        RMUC 2027 地图标点指令（MapClickCmd）仅指挥端可用且待实机核实，当前禁用发送入口。
+      </p>
       <div class="form-row">
         <label>地图坐标</label>
         <div class="input-group">
@@ -81,11 +85,14 @@
           <option :value="2">包含哨兵全体</option>
         </select>
       </div>
-      <button class="send-btn" @click="sendMapClick">发送地图标记</button>
+      <button class="send-btn" :disabled="!isTabEnabled('MapClickInfoNotify')" @click="sendMapClick">发送地图标记</button>
     </div>
 
     <!-- AssemblyCommand - 工程装配指令 -->
     <div v-if="activeTab === 'assembly'" class="command-form">
+      <p v-if="isRm2027" class="hint warning-hint">
+        RMUC 2027 科技核心装配指令（AssemblyCommand）在重装/指挥端的权限待实机核实，当前禁用发送入口。
+      </p>
       <div class="form-row">
         <label>装配操作</label>
         <select v-model.number="assembly.operation">
@@ -102,7 +109,7 @@
           <option :value="4">4级难度</option>
         </select>
       </div>
-      <button class="send-btn" @click="sendAssembly">发送装配指令</button>
+      <button class="send-btn" :disabled="!isTabEnabled('AssemblyCommand')" @click="sendAssembly">发送装配指令</button>
     </div>
 
     <!-- RobotPerformanceSelectionCommand - 性能体系选择 -->
@@ -112,8 +119,8 @@
         <select v-model.number="performance.shooter">
           <option :value="1">冷却优先</option>
           <option :value="2">爆发优先</option>
-          <option :value="3">英雄近战优先</option>
-          <option :value="4">英雄远程优先</option>
+          <option v-if="!isRm2027" :value="3">英雄近战优先</option>
+          <option v-if="!isRm2027" :value="4">英雄远程优先</option>
         </select>
       </div>
       <div class="form-row">
@@ -121,15 +128,18 @@
         <select v-model.number="performance.chassis">
           <option :value="1">血量优先</option>
           <option :value="2">功率优先</option>
-          <option :value="3">英雄近战优先</option>
-          <option :value="4">英雄远程优先</option>
+          <option v-if="!isRm2027" :value="3">英雄近战优先</option>
+          <option v-if="!isRm2027" :value="4">英雄远程优先</option>
         </select>
       </div>
-      <button class="send-btn" @click="sendPerformance">发送性能选择</button>
+      <button class="send-btn" :disabled="!isTabEnabled('RobotPerformanceSelectionCommand')" @click="sendPerformance">发送性能选择</button>
     </div>
 
     <!-- HeroDeployModeEventCommand - 英雄部署模式 -->
     <div v-if="activeTab === 'hero'" class="command-form">
+      <p v-if="isRm2027" class="hint warning-hint">
+        RMUC 2027 协议已移除英雄部署模式指令（HeroDeployModeEventCommand），当前禁用发送入口。
+      </p>
       <div class="form-row">
         <label>部署模式</label>
         <select v-model.number="heroMode.mode">
@@ -137,24 +147,30 @@
           <option :value="1">进入部署</option>
         </select>
       </div>
-      <p class="hint">仅远程优先英雄机器人可用</p>
-      <button class="send-btn" @click="sendHeroMode">发送部署指令</button>
+      <p v-if="!isRm2027" class="hint">仅远程优先英雄机器人可用</p>
+      <button class="send-btn" :disabled="!isTabEnabled('HeroDeployModeEventCommand')" @click="sendHeroMode">发送部署指令</button>
     </div>
 
     <!-- RuneActivateCommand - 能量机关激活 -->
     <div v-if="activeTab === 'rune'" class="command-form">
+      <p v-if="isRm2027" class="hint warning-hint">
+        RMUC 2027 能量机关激活指令（RuneActivateCommand）触发权限待实机核实，当前禁用发送入口。
+      </p>
       <div class="form-row">
         <label>激活状态</label>
         <select v-model.number="rune.activate">
           <option :value="1">激活能量机关</option>
         </select>
       </div>
-      <p class="hint">仅步兵操作手或哨兵机器人可触发</p>
-      <button class="send-btn" @click="sendRune">发送激活指令</button>
+      <p v-if="!isRm2027" class="hint">仅步兵操作手或哨兵机器人可触发</p>
+      <button class="send-btn" :disabled="!isTabEnabled('RuneActivateCommand')" @click="sendRune">发送激活指令</button>
     </div>
 
     <!-- DartCommand - 飞镖控制 -->
     <div v-if="activeTab === 'dart'" class="command-form">
+      <p v-if="isRm2027" class="hint warning-hint">
+        RMUC 2027 飞镖控制指令（DartCommand）仅指挥端可用且待实机核实，当前禁用发送入口。
+      </p>
       <div class="form-row">
         <label>目标选择</label>
         <select v-model.number="dart.targetId">
@@ -171,11 +187,14 @@
           <label><input v-model="dart.open" type="checkbox" /> 开启闸门</label>
         </div>
       </div>
-      <button class="send-btn" @click="sendDart">发送飞镖指令</button>
+      <button class="send-btn" :disabled="!isTabEnabled('DartCommand')" @click="sendDart">发送飞镖指令</button>
     </div>
 
     <!-- GuardCtrlCommand - 哨兵控制 -->
     <div v-if="activeTab === 'guard'" class="command-form">
+      <p v-if="isRm2027" class="hint warning-hint">
+        RMUC 2027 哨兵控制指令（SentryCtrlCommand）仅指挥端可用且待实机核实，当前禁用发送入口。
+      </p>
       <div class="form-row">
         <label>控制指令</label>
         <select v-model.number="guard.commandId">
@@ -191,11 +210,14 @@
           <option :value="10">移动姿态</option>
         </select>
       </div>
-      <button class="send-btn" @click="sendGuard">发送哨兵指令</button>
+      <button class="send-btn" :disabled="!isTabEnabled('SentryCtrlCommand')" @click="sendGuard">发送哨兵指令</button>
     </div>
 
     <!-- AirSupportCommand - 空中支援 -->
     <div v-if="activeTab === 'air'" class="command-form">
+      <p v-if="isRm2027" class="hint warning-hint">
+        RMUC 2027 协议已移除空中支援指令（AirSupportCommand），当前禁用发送入口。
+      </p>
       <div class="form-row">
         <label>支援类型</label>
         <select v-model.number="airSupport.commandId">
@@ -204,7 +226,7 @@
           <option :value="3">中断空中支援</option>
         </select>
       </div>
-      <button class="send-btn" @click="sendAirSupport">发送支援指令</button>
+      <button class="send-btn" :disabled="!isTabEnabled('AirSupportCommand')" @click="sendAirSupport">发送支援指令</button>
     </div>
 
     <!-- 发送状态 -->
@@ -215,7 +237,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive } from 'vue'
+import { ref, reactive, computed, watch } from 'vue'
+import { competitionRuleManager } from '@/app/competitionRules'
 
 // ==================== Props ====================
 defineProps<{
@@ -223,17 +246,22 @@ defineProps<{
   connected?: boolean
 }>()
 
+const activeRule = computed(() => competitionRuleManager.activeRule.value)
+const isRm2027 = computed(() => activeRule.value.id === 'rm2027')
+const isTabEnabled = (commandType: string): boolean =>
+  competitionRuleManager.isActiveRuleCommandEnabled(commandType)
+
 // ==================== 指令标签页 ====================
 const commandTabs = [
-  { id: 'remote', label: '遥控' },
-  { id: 'map', label: '地图' },
-  { id: 'assembly', label: '装配' },
-  { id: 'performance', label: '性能' },
-  { id: 'hero', label: '英雄' },
-  { id: 'rune', label: '能量' },
-  { id: 'dart', label: '飞镖' },
-  { id: 'guard', label: '哨兵' },
-  { id: 'air', label: '空援' }
+  { id: 'remote', label: '遥控', commandType: 'KeyboardMouseControl' },
+  { id: 'map', label: '地图', commandType: 'MapClickInfoNotify' },
+  { id: 'assembly', label: '装配', commandType: 'AssemblyCommand' },
+  { id: 'performance', label: '性能', commandType: 'RobotPerformanceSelectionCommand' },
+  { id: 'hero', label: '英雄', commandType: 'HeroDeployModeEventCommand' },
+  { id: 'rune', label: '能量', commandType: 'RuneActivateCommand' },
+  { id: 'dart', label: '飞镖', commandType: 'DartCommand' },
+  { id: 'guard', label: '哨兵', commandType: 'SentryCtrlCommand' },
+  { id: 'air', label: '空援', commandType: 'AirSupportCommand' }
 ]
 
 const activeTab = ref('remote')
@@ -338,8 +366,16 @@ async function sendMqttCommand(topic: string, messageType: string, payload: obje
   }
 }
 
+watch(isRm2027, (rm2027) => {
+  if (rm2027) {
+    if (performance.shooter > 2) performance.shooter = 1
+    if (performance.chassis > 2) performance.chassis = 1
+  }
+})
+
 function hexToBytes(hex: string): Uint8Array {
-  const bytes = new Uint8Array(Math.min(hex.length / 2, 30))
+  const maxLen = isRm2027.value ? 60 : 30
+  const bytes = new Uint8Array(Math.min(Math.floor(hex.length / 2), maxLen))
   for (let i = 0; i < bytes.length; i++) {
     bytes[i] = parseInt(hex.substr(i * 2, 2), 16) || 0
   }
@@ -540,6 +576,34 @@ async function sendAirSupport(): Promise<void> {
 
 .send-btn:active {
   transform: translateY(0);
+}
+
+.send-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.tab-btn.disabled {
+  opacity: 0.65;
+}
+
+.tab-pending-tag {
+  margin-left: 4px;
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(245, 158, 11, 0.25);
+  color: #fcd34d;
+}
+
+.warning-hint {
+  color: #fcd34d;
+  font-style: normal;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  border-radius: 6px;
+  padding: 8px 10px;
 }
 
 /* 状态消息 */

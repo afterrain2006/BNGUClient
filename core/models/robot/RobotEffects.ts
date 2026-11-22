@@ -32,11 +32,11 @@ export interface RobotRespawnState {
   canPayForRespawn?: boolean
 }
 export interface RobotSystems {
-  sentry?: { posture?: 'attack' | 'defense' | 'move' | 'unknown'; weakened?: boolean }
+  sentry?: { posture?: 'attack' | 'defense' | 'move' | 'unknown'; weakened?: boolean; powered?: boolean }
   airSupport?: { state?: 'idle' | 'active' | 'locked' | 'unknown'; remainingSeconds?: number; cost?: number; targeted?: boolean; shooterState?: number }
   deployment?: { deployed?: boolean }
   engineering?: { maximumDifficultyLevel?: number; basicState?: number; putinState?: number; moveState?: number; rotateState?: number; enemyCoreStatus?: number; remainTimeAll?: number; remainTimeStep?: number }
-  dart?: { target?: 'outpost' | 'base-fixed' | 'base-random-fixed' | 'base-random-moving' | 'base-end-moving' | 'unknown'; gateOpen?: boolean }
+  dart?: { target?: 'outpost' | 'base-fixed' | 'base-random-fixed' | 'base-random-moving' | 'base-end-moving' | 'unknown'; gateOpen?: boolean; gateState?: 'closed' | 'opening' | 'open' | 'unknown' }
   controlResult?: { commandId?: number; resultCode?: number }
   path?: { intention?: 'attack' | 'defense' | 'move' | 'unknown'; points: { x: number; y: number }[] }
 }

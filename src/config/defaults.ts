@@ -50,7 +50,7 @@ export const UDP_CODEC_OPTIONS = [
  * 默认 MQTT 配置
  * 主题名称直接使用 Proto 消息名称，无前缀
  */
-export { DEFAULT_MQTT_CONFIG } from '@rules/rm2026'
+export { DEFAULT_MQTT_CONFIG } from '@rules/rm2027'
 
 /**
  * 默认本地 MQTT Broker 端口

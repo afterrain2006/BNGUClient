@@ -1,19 +1,62 @@
+import { reactive } from 'vue'
 import type { UnlistenFn } from '@tauri-apps/api/event'
-import type { MqttStatus } from '@/communication/mqtt/mqttAdapter'
+import { getMqttConnectionStamp, mqttAdapter, type MqttConnectionStamp, type MqttStatus } from '@/communication/mqtt/mqttAdapter'
+import { startMqttRule } from '@/communication/mqtt/mqttRuleRunner'
 import type { MqttRule } from '@core/rules/types'
-import { createRm2026Rule, parseRm2026Identity } from '@rules/rm2026'
 import type { Team } from '@core/models/match/MatchState'
+import {
+  competitionRuleManager,
+  type CompetitionRuleDescriptor,
+  type CompetitionRuleId
+} from '@/app/competitionRules'
 
-// Owns only the Rule runner for one active MQTT connection identity.
+export type RuleLifecycleDescriptor = Pick<
+  CompetitionRuleDescriptor,
+  'id' | 'label' | 'parseIdentity' | 'createRule'
+>
+
+export type MqttUiStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'reconnecting'
+  | 'connected'
+  | 'error'
+
+export interface AuthorizedSessionContext {
+  attemptId: number
+  sessionEpoch: number
+  ruleId: CompetitionRuleId
+  roleKey: string
+  roleLabel: string
+  clientId: string
+  robotId: number
+  team: Team
+  minStatusRevision: number
+  minBackendSessionId: number
+  backendSessionId?: number
+}
+
+// Owns only the Rule runner for one active MQTT connection identity and active competition rule.
 export function createRm2026RuleLifecycle(
-  startRule: (rule: MqttRule) => Promise<UnlistenFn>,
+  startRule: (rule: MqttRule, connection: MqttConnectionStamp | null) => Promise<UnlistenFn>,
   invalidateSessionData: () => void,
-  onSessionTeamChange: (team: Team | null) => void = () => {}
-): { reconcile: (status: MqttStatus) => void; dispose: () => void } {
+  onSessionTeamChange: (team: Team | null) => void = () => {},
+  getRuleDescriptor: () => RuleLifecycleDescriptor = () => competitionRuleManager.activeRule.value,
+  isStatusAuthorized?: (
+    status: MqttStatus,
+    ruleDescriptor: RuleLifecycleDescriptor
+  ) => { authorized: boolean; sessionKey?: string }
+): {
+  reconcile: (status: MqttStatus) => void
+  stopSession: () => void
+  dispose: () => void
+} {
   let stopRule: UnlistenFn | undefined
   let disposed = false
   let generation = 0
   let desiredClientId: string | null = null
+  let desiredRuleId: string | null = null
+  let desiredSessionKey: string | null = null
   let lastStatusRevision = -1
 
   function stopCurrentRule(): void {
@@ -21,14 +64,18 @@ export function createRm2026RuleLifecycle(
     stopRule?.()
     stopRule = undefined
     desiredClientId = null
+    desiredRuleId = null
+    desiredSessionKey = null
     onSessionTeamChange(null)
     invalidateSessionData()
   }
 
   function reconcile(status: MqttStatus): void {
     if (disposed) return
+    const ruleDescriptor = getRuleDescriptor()
+    const logTag = `[${ruleDescriptor.id.toUpperCase()}]`
     if (!Number.isSafeInteger(status.revision) || status.revision < 0) {
-      console.warn('[RM2026] MQTT status has no valid revision; refusing to infer connection identity')
+      console.warn(`${logTag} MQTT status has no valid revision; refusing to infer connection identity`)
       return
     }
     if (status.revision <= lastStatusRevision) return
@@ -42,22 +89,43 @@ export function createRm2026RuleLifecycle(
     const clientId = status.clientId
     if (!clientId) {
       stopCurrentRule()
-      console.warn('[RM2026] connected MQTT status has no active clientId; Rule not started')
+      console.warn(`${logTag} connected MQTT status has no active clientId; Rule not started`)
       return
     }
-    if (clientId === desiredClientId) return
+
+    let nextSessionKey = `${ruleDescriptor.id}:${clientId}`
+    if (isStatusAuthorized) {
+      const check = isStatusAuthorized(status, ruleDescriptor)
+      if (!check.authorized) {
+        stopCurrentRule()
+        return
+      }
+      if (check.sessionKey) {
+        nextSessionKey = check.sessionKey
+      }
+    }
+
+    if (
+      clientId === desiredClientId &&
+      ruleDescriptor.id === desiredRuleId &&
+      nextSessionKey === desiredSessionKey
+    ) {
+      return
+    }
 
     stopCurrentRule()
-    const identity = parseRm2026Identity(clientId)
+    const identity = ruleDescriptor.parseIdentity(clientId)
     if (identity === null) {
-      console.error(`[RM2026] active MQTT clientId "${clientId}" is not a supported robot ID; Rule not started`)
+      console.error(`${logTag} active MQTT clientId "${clientId}" is not a supported robot ID for ${ruleDescriptor.label}; Rule not started`)
       return
     }
 
     desiredClientId = clientId
+    desiredRuleId = ruleDescriptor.id
+    desiredSessionKey = nextSessionKey
     onSessionTeamChange(identity.team)
     const currentGeneration = generation
-    const rule = createRm2026Rule({ selfRobotId: identity.robotId })
+    const rule = ruleDescriptor.createRule({ selfRobotId: identity.robotId })
     void startRule({
       handle(message) {
         return !disposed && currentGeneration === generation ? rule.handle(message) : []
@@ -65,22 +133,28 @@ export function createRm2026RuleLifecycle(
       reset() {
         rule.reset()
       }
-    }).then(unlisten => {
+    }, getMqttConnectionStamp(status)).then(unlisten => {
       if (disposed || currentGeneration !== generation) {
         unlisten()
         return
       }
       stopRule = unlisten
-      console.log(`[startup] RM2026 Rule started for active clientId ${clientId}`)
+      console.log(`[startup] ${ruleDescriptor.label} Rule started for active clientId ${clientId}`)
     }).catch(error => {
       if (currentGeneration !== generation || disposed) return
       desiredClientId = null
-      console.warn('[startup] RM2026 Rule listener unavailable', error)
+      desiredRuleId = null
+      desiredSessionKey = null
+      console.warn(`[startup] ${ruleDescriptor.label} Rule listener unavailable`, error)
     })
   }
 
   return {
     reconcile,
+    stopSession() {
+      if (disposed) return
+      stopCurrentRule()
+    },
     dispose() {
       if (disposed) return
       disposed = true
@@ -88,3 +162,647 @@ export function createRm2026RuleLifecycle(
     }
   }
 }
+
+export interface MqttConnectEndpointInput {
+  host?: string
+  port?: number
+  brokerUrl?: string
+  username?: string
+  password?: string
+}
+
+export interface MqttTransportLike {
+  connect: (config: {
+    host: string
+    port: number
+    clientId: string
+    username?: string
+    password?: string
+    topics: string[]
+  }) => Promise<unknown>
+  disconnect: () => Promise<unknown>
+  getStatus: () => Promise<MqttStatus>
+  onStatus?: (handler: (status: MqttStatus) => void) => Promise<UnlistenFn> | UnlistenFn
+}
+
+export interface MqttSessionControllerOptions {
+  ruleManager?: typeof competitionRuleManager
+  transport?: MqttTransportLike
+  startRule?: (rule: MqttRule, connection: MqttConnectionStamp | null) => Promise<UnlistenFn>
+  invalidateSessionData?: () => void
+  onSessionTeamChange?: (team: Team | null) => void
+  onConnectionStateChange?: (snapshot: {
+    status: MqttUiStatus
+    connected: boolean
+    activeClientId: string | null
+    reconnectAttempt: number
+  }) => void
+}
+
+function getDefaultTransport(): MqttTransportLike {
+  const getWindowMqtt = () =>
+    (globalThis as { window?: { api?: { mqtt?: MqttTransportLike } } }).window?.api?.mqtt
+  return {
+    async connect(config) {
+      const winMqtt = getWindowMqtt()
+      if (winMqtt?.connect) return await winMqtt.connect(config)
+      return await mqttAdapter.connect(config)
+    },
+    async disconnect() {
+      const winMqtt = getWindowMqtt()
+      if (winMqtt?.disconnect) return await winMqtt.disconnect()
+      return await mqttAdapter.disconnect()
+    },
+    async getStatus() {
+      const winMqtt = getWindowMqtt()
+      if (winMqtt?.getStatus) return await winMqtt.getStatus()
+      return await mqttAdapter.getStatus()
+    },
+    async onStatus(handler) {
+      const winMqtt = getWindowMqtt()
+      if (winMqtt?.onStatus) return await winMqtt.onStatus(handler)
+      return await mqttAdapter.onStatus(handler)
+    }
+  }
+}
+
+function parseEndpointHostPort(endpoint: MqttConnectEndpointInput): { host: string; port: number } {
+  if (endpoint.host) {
+    return {
+      host: endpoint.host.trim() || '127.0.0.1',
+      port: endpoint.port || 3333
+    }
+  }
+  const brokerUrl = (endpoint.brokerUrl || 'mqtt://127.0.0.1:3333').trim()
+  const match = brokerUrl.match(/^mqtts?:\/\/([^:/]+)(?::(\d+))?/i)
+  return {
+    host: match?.[1] || '127.0.0.1',
+    port: match?.[2] ? parseInt(match[2], 10) : endpoint.port || 3333
+  }
+}
+
+export function createMqttSessionController(options: MqttSessionControllerOptions = {}) {
+  const ruleManager = options.ruleManager ?? competitionRuleManager
+  const transport = options.transport ?? getDefaultTransport()
+  const startRule = options.startRule ?? startMqttRule
+  const invalidateCallbacks = new Set<() => void>()
+  const teamChangeCallbacks = new Set<(team: Team | null) => void>()
+  const connectionStateCallbacks = new Set<
+    (snapshot: {
+      status: MqttUiStatus
+      connected: boolean
+      activeClientId: string | null
+      reconnectAttempt: number
+    }) => void
+  >()
+  const releaseControlCallbacks = new Set<() => void>()
+
+  if (options.invalidateSessionData) invalidateCallbacks.add(options.invalidateSessionData)
+  if (options.onSessionTeamChange) teamChangeCallbacks.add(options.onSessionTeamChange)
+  if (options.onConnectionStateChange) connectionStateCallbacks.add(options.onConnectionStateChange)
+
+  const state = reactive<{
+    status: MqttUiStatus
+    connected: boolean
+    activeClientId: string | null
+    reconnectAttempt: number
+    connectionStamp: MqttConnectionStamp | null
+    teardownInProgress: boolean
+    needsManualReconnect: boolean
+    switchNotice: string
+    controlArmed: boolean
+  }>({
+    status: 'disconnected',
+    connected: false,
+    activeClientId: null,
+    reconnectAttempt: 0,
+    connectionStamp: null,
+    teardownInProgress: false,
+    needsManualReconnect: false,
+    switchNotice: '',
+    controlArmed: false
+  })
+
+  let disposed = false
+  let attemptSeq = 0
+  let latestConnectAttemptId = 0
+  let teardownGeneration = 0
+  let teardownPromise: Promise<void> | null = null
+  let lastSeenBackendRevision = -1
+  let lastSeenBackendSessionId = 0
+  let teardownFenceRevision = -1
+  let backendHasActiveOrPendingSession = false
+  let inFlightConnects = 0
+  let authorizedSession: AuthorizedSessionContext | null = null
+
+  function emitConnectionState(): void {
+    const snapshot = {
+      status: state.status,
+      connected: state.connected,
+      activeClientId: state.activeClientId,
+      reconnectAttempt: state.reconnectAttempt
+    }
+    for (const cb of connectionStateCallbacks) {
+      cb(snapshot)
+    }
+  }
+
+  function applyConnectionState(
+    status: MqttUiStatus,
+    connected: boolean,
+    activeClientId: string | null,
+    reconnectAttempt = 0,
+    connectionStamp: MqttConnectionStamp | null = null
+  ): void {
+    state.connectionStamp = connectionStamp
+    state.status = status
+    state.connected = connected
+    state.activeClientId = activeClientId
+    state.reconnectAttempt = reconnectAttempt
+    emitConnectionState()
+  }
+
+  function releaseControl(): void {
+    state.controlArmed = false
+    for (const cb of releaseControlCallbacks) {
+      cb()
+    }
+  }
+
+  function isSessionContextCurrentlyValid(auth: AuthorizedSessionContext | null): auth is AuthorizedSessionContext {
+    if (!auth || state.teardownInProgress) return false
+    if (auth.sessionEpoch !== ruleManager.state.sessionEpoch) return false
+    if (auth.ruleId !== ruleManager.state.activeRuleId) return false
+    const currentPos = ruleManager.activeOperatorPosition.value
+    if (!currentPos) return false
+    if (
+      currentPos.ruleId !== auth.ruleId ||
+      currentPos.roleKey !== auth.roleKey ||
+      currentPos.roleLabel !== auth.roleLabel ||
+      currentPos.clientId !== auth.clientId ||
+      currentPos.robotId !== auth.robotId
+    ) {
+      return false
+    }
+    return true
+  }
+
+  const lifecycle = createRm2026RuleLifecycle(
+    startRule,
+    () => {
+      for (const cb of invalidateCallbacks) {
+        cb()
+      }
+    },
+    team => {
+      for (const cb of teamChangeCallbacks) {
+        cb(team)
+      }
+    },
+    () => ruleManager.activeRule.value,
+    (status, ruleDescriptor) => {
+      const auth = authorizedSession
+      if (!isSessionContextCurrentlyValid(auth)) {
+        return { authorized: false }
+      }
+      if (ruleDescriptor.id !== auth.ruleId) {
+        return { authorized: false }
+      }
+      if (status.revision <= auth.minStatusRevision) {
+        return { authorized: false }
+      }
+      if (status.clientId !== auth.clientId) {
+        return { authorized: false }
+      }
+      return {
+        authorized: true,
+        sessionKey: `${auth.attemptId}:${auth.sessionEpoch}:${auth.ruleId}:${auth.roleKey}:${auth.clientId}`
+      }
+    }
+  )
+
+  function beginTeardown(
+    reason: string,
+    forceBackendDisconnect: boolean,
+    targetConnectSeq?: number
+  ): Promise<void> {
+    // 若此清理来自某个旧的 connect 请求，但用户已经发起了新的连接会话，则旧请求的清理不得作用于新会话
+    if (
+      targetConnectSeq !== undefined &&
+      (latestConnectAttemptId !== targetConnectSeq || authorizedSession !== null)
+    ) {
+      return Promise.resolve()
+    }
+
+    const hadActiveOrPending =
+      forceBackendDisconnect ||
+      authorizedSession !== null ||
+      backendHasActiveOrPendingSession ||
+      state.connected ||
+      state.status === 'connected' ||
+      state.status === 'connecting' ||
+      state.status === 'reconnecting' ||
+      state.teardownInProgress
+
+    // 1. 立即退出操控并释放键鼠捕获
+    releaseControl()
+
+    // 2. 立即撤销当前授权会话并推进代次与版本栅栏
+    authorizedSession = null
+    attemptSeq += 1
+    teardownFenceRevision = Math.max(teardownFenceRevision, lastSeenBackendRevision)
+
+    // 3. 立即停止规则监听并清空旧会话遥测数据与联机状态
+    lifecycle.stopSession()
+    applyConnectionState('disconnected', false, null, 0)
+
+    if (!hadActiveOrPending) {
+      return Promise.resolve()
+    }
+
+    state.needsManualReconnect = true
+    state.teardownInProgress = true
+    const myTeardownGen = ++teardownGeneration
+    const teardownConnectSeq = latestConnectAttemptId
+    const previousTeardown = teardownPromise
+
+    const nextTeardown = (async () => {
+      if (previousTeardown) {
+        try {
+          await previousTeardown
+        } catch {
+          // Ignore previous teardown error
+        }
+      }
+      if (latestConnectAttemptId !== teardownConnectSeq || authorizedSession !== null) {
+        return
+      }
+      try {
+        await transport.disconnect()
+      } catch (error) {
+        console.warn(`[MQTT] Teardown disconnect failed (${reason}):`, error)
+      }
+      try {
+        if (latestConnectAttemptId === teardownConnectSeq && authorizedSession === null) {
+          const postStatus = await transport.getStatus()
+          if (postStatus && Number.isSafeInteger(postStatus.revision) && postStatus.revision >= 0) {
+            lastSeenBackendRevision = Math.max(lastSeenBackendRevision, postStatus.revision)
+            teardownFenceRevision = Math.max(teardownFenceRevision, postStatus.revision)
+            lastSeenBackendSessionId = Math.max(lastSeenBackendSessionId, postStatus.sessionId ?? 0)
+          }
+        }
+      } catch {
+        // Ignore getStatus failure during teardown
+      } finally {
+        if (myTeardownGen === teardownGeneration) {
+          if (latestConnectAttemptId === teardownConnectSeq && authorizedSession === null) {
+            backendHasActiveOrPendingSession = false
+          }
+          state.teardownInProgress = false
+          teardownPromise = null
+        }
+      }
+    })()
+
+    teardownPromise = nextTeardown
+    return nextTeardown
+  }
+
+  const stopRuleSwitchSubscription = ruleManager.onRuleOrPositionSwitch(event => {
+    const wasActiveOrPending =
+      authorizedSession !== null ||
+      backendHasActiveOrPendingSession ||
+      state.connected ||
+      state.status === 'connected' ||
+      state.status === 'connecting' ||
+      state.status === 'reconnecting' ||
+      state.teardownInProgress
+
+    void beginTeardown(event.reason, wasActiveOrPending)
+
+    if (wasActiveOrPending) {
+      const reasonText = event.reason === 'rule-change' ? '比赛规则已切换' : '操控位置已变更'
+      state.switchNotice = `${reasonText}：已退出操控、断开旧连接并清除旧会话状态。请确认操控位置后手动点击连接，重连后需手动启用操控。`
+    } else if (!event.nextPosition) {
+      state.switchNotice = `当前规则（${ruleManager.activeRule.value.label}）尚未选择有效操控位置，请在「机器人」页选择阵营与岗位。`
+    } else {
+      state.switchNotice = ''
+    }
+  })
+
+  function reconcileStatus(rawStatus: MqttStatus): void {
+    if (disposed || !rawStatus) return
+    if (!Number.isSafeInteger(rawStatus.revision) || rawStatus.revision < 0) {
+      console.warn('[MQTT] Ignoring status payload without valid revision')
+      return
+    }
+    if (rawStatus.revision <= lastSeenBackendRevision) {
+      return
+    }
+    const auth = authorizedSession
+    if (isSessionContextCurrentlyValid(auth)) {
+      if (rawStatus.revision <= auth.minStatusRevision) return
+      if (rawStatus.sessionId !== undefined && (
+        rawStatus.sessionId <= auth.minBackendSessionId ||
+        (auth.backendSessionId !== undefined && rawStatus.sessionId !== auth.backendSessionId)
+      )) return
+      if ((rawStatus.connected || rawStatus.status === 'connected') && rawStatus.clientId !== auth.clientId) return
+      auth.backendSessionId ??= rawStatus.sessionId
+    }
+    lastSeenBackendRevision = Math.max(lastSeenBackendRevision, rawStatus.revision)
+    lastSeenBackendSessionId = Math.max(lastSeenBackendSessionId, rawStatus.sessionId ?? 0)
+
+    const rawIsActive =
+      Boolean(rawStatus.connected) ||
+      rawStatus.status === 'connected' ||
+      rawStatus.status === 'connecting' ||
+      rawStatus.status === 'reconnecting'
+
+    if (rawIsActive) {
+      backendHasActiveOrPendingSession = true
+    }
+
+    if (!isSessionContextCurrentlyValid(auth)) {
+      teardownFenceRevision = Math.max(teardownFenceRevision, rawStatus.revision)
+      releaseControl()
+      lifecycle.stopSession()
+      if (state.status !== 'error' || rawIsActive) {
+        applyConnectionState('disconnected', false, null, 0)
+      }
+      if (rawIsActive && !state.teardownInProgress) {
+        // 旧会话迟到的 connected / connecting / reconnecting 状态：强制终止旧连接，绝不恢复联机或启动新规则
+        void beginTeardown('unauthorized-late-status', true, latestConnectAttemptId)
+      }
+      return
+    }
+
+    if (rawStatus.status === 'connected' && rawStatus.connected) {
+      state.needsManualReconnect = false
+      state.switchNotice = ''
+      lifecycle.reconcile(rawStatus)
+      applyConnectionState('connected', true, auth.clientId, 0, getMqttConnectionStamp(rawStatus))
+      return
+    }
+
+    if (rawStatus.status === 'reconnecting') {
+      releaseControl()
+      lifecycle.reconcile({
+        ...rawStatus,
+        connected: false,
+        clientId: null
+      })
+      applyConnectionState('reconnecting', false, null, rawStatus.reconnectAttempt ?? 1)
+      return
+    }
+
+    if (rawStatus.status === 'connecting') {
+      releaseControl()
+      lifecycle.reconcile({
+        ...rawStatus,
+        connected: false,
+        clientId: null
+      })
+      applyConnectionState('connecting', false, null, 0)
+      return
+    }
+
+    // 'disconnected' or 'error'
+    releaseControl()
+    backendHasActiveOrPendingSession = false
+    const nextUiStatus: MqttUiStatus = rawStatus.status === 'error' ? 'error' : 'disconnected'
+    lifecycle.reconcile({
+      ...rawStatus,
+      connected: false,
+      clientId: null
+    })
+    applyConnectionState(nextUiStatus, false, null, 0)
+  }
+
+  async function connect(
+    endpoint: MqttConnectEndpointInput = {},
+    connectOptions: { auto?: boolean; reason?: string } = {}
+  ): Promise<{
+    success: boolean
+    reason:
+      | 'connected'
+      | 'paused-by-teardown'
+      | 'manual-reconnect-required'
+      | 'already-connecting'
+      | 'invalid-operator-position'
+      | 'cancelled-by-switch'
+      | 'connect-failed'
+      | 'connect-error'
+      | 'status-not-connected'
+  }> {
+    if (disposed) {
+      return { success: false, reason: 'connect-failed' }
+    }
+
+    // 旧连接退出前暂停新连接请求
+    if (state.teardownInProgress || teardownPromise !== null) {
+      if (!connectOptions.auto) {
+        state.switchNotice = '旧连接正在退出，新连接请求已暂停，请待断开完成后再手动连接。'
+      }
+      console.log('[MQTT] Connect paused: previous session teardown still in progress')
+      return { success: false, reason: 'paused-by-teardown' }
+    }
+
+    if (connectOptions.auto && state.needsManualReconnect) {
+      console.log('[MQTT] Auto connect skipped: manual reconnect required')
+      return { success: false, reason: 'manual-reconnect-required' }
+    }
+
+    if (inFlightConnects > 0 && authorizedSession !== null) {
+      return { success: false, reason: 'already-connecting' }
+    }
+
+    const rule = ruleManager.activeRule.value
+    const position = ruleManager.activeOperatorPosition.value
+    if (
+      !position ||
+      position.ruleId !== rule.id ||
+      rule.parseClientId(position.clientId) !== position.robotId
+    ) {
+      if (!connectOptions.auto) {
+        applyConnectionState('error', false, null, 0)
+        state.switchNotice = `请先在「机器人」标签页选择 ${rule.label} 支持的操控位置（先选红/蓝方，再选岗位）`
+      }
+      return { success: false, reason: 'invalid-operator-position' }
+    }
+
+    // 每次连接前确保未启用操控，重连后必须手动启用
+    releaseControl()
+
+    const myAttemptId = ++attemptSeq
+    const myConnectSeq = ++latestConnectAttemptId
+    const myEpoch = ruleManager.state.sessionEpoch
+    const minRevision = Math.max(lastSeenBackendRevision, teardownFenceRevision)
+    authorizedSession = {
+      attemptId: myAttemptId,
+      sessionEpoch: myEpoch,
+      ruleId: rule.id,
+      roleKey: position.roleKey,
+      roleLabel: position.roleLabel,
+      clientId: position.clientId,
+      robotId: position.robotId,
+      team: position.team,
+      minStatusRevision: minRevision,
+      minBackendSessionId: lastSeenBackendSessionId
+    }
+
+    backendHasActiveOrPendingSession = true
+    inFlightConnects += 1
+    applyConnectionState('connecting', false, null, 0)
+
+    const { host, port } = parseEndpointHostPort(endpoint)
+    const topics = [...rule.defaultMqttConfig.topics]
+
+    const isThisAttemptStillValid = (): boolean =>
+      !disposed &&
+      !state.teardownInProgress &&
+      latestConnectAttemptId === myConnectSeq &&
+      authorizedSession !== null &&
+      authorizedSession.attemptId === myAttemptId &&
+      authorizedSession.sessionEpoch === myEpoch &&
+      isSessionContextCurrentlyValid(authorizedSession)
+
+    const cleanupStaleAttemptOnly = async (reason: string): Promise<void> => {
+      // 仅当没有新的连接请求启动（latestConnectAttemptId === myConnectSeq 且当前无新授权会话）时才清理旧后台连接；
+      // 若用户已手动建立新连接，旧请求的迟到返回绝不能触发 teardown 断开新连接。
+      if (latestConnectAttemptId === myConnectSeq && authorizedSession === null) {
+        await beginTeardown(reason, true, myConnectSeq)
+      }
+    }
+
+    try {
+      const rawResult = await transport.connect({
+        host,
+        port,
+        clientId: position.clientId,
+        username: endpoint.username || undefined,
+        password: endpoint.password || undefined,
+        topics
+      })
+
+      if (!isThisAttemptStillValid()) {
+        await cleanupStaleAttemptOnly('stale-connect-resolved-after-switch')
+        return { success: false, reason: 'cancelled-by-switch' }
+      }
+
+      const ok =
+        typeof rawResult === 'boolean'
+          ? rawResult
+          : Boolean((rawResult as { success?: unknown })?.success ?? rawResult)
+
+      if (!ok) {
+        authorizedSession = null
+        backendHasActiveOrPendingSession = false
+        lifecycle.stopSession()
+        applyConnectionState('error', false, null, 0)
+        return { success: false, reason: 'connect-failed' }
+      }
+
+      const statusSnapshot = await transport.getStatus()
+      if (!isThisAttemptStillValid()) {
+        await cleanupStaleAttemptOnly('stale-get-status-resolved-after-switch')
+        return { success: false, reason: 'cancelled-by-switch' }
+      }
+
+      reconcileStatus(statusSnapshot)
+      state.controlArmed = false
+      return {
+        success: state.connected,
+        reason: state.connected ? 'connected' : 'status-not-connected'
+      }
+    } catch (error) {
+      if (!isThisAttemptStillValid()) {
+        await cleanupStaleAttemptOnly('stale-connect-error-after-switch')
+        return { success: false, reason: 'cancelled-by-switch' }
+      }
+      authorizedSession = null
+      backendHasActiveOrPendingSession = false
+      lifecycle.stopSession()
+      applyConnectionState('error', false, null, 0)
+      console.error('[MQTT] 连接错误:', error)
+      return { success: false, reason: 'connect-error' }
+    } finally {
+      inFlightConnects = Math.max(0, inFlightConnects - 1)
+    }
+  }
+
+  async function disconnect(reason = 'manual-disconnect'): Promise<void> {
+    await beginTeardown(reason, true)
+  }
+
+  function markEndpointChanged(reason: string): void {
+    state.needsManualReconnect = true
+    const wasActiveOrPending =
+      authorizedSession !== null ||
+      backendHasActiveOrPendingSession ||
+      state.connected ||
+      state.status === 'connected' ||
+      state.status === 'connecting' ||
+      state.status === 'reconnecting'
+    if (wasActiveOrPending) {
+      void beginTeardown(`endpoint-${reason}`, true)
+    }
+  }
+
+  function armControl(): boolean {
+    if (
+      state.teardownInProgress ||
+      !state.connected ||
+      !isSessionContextCurrentlyValid(authorizedSession) ||
+      state.activeClientId !== authorizedSession.clientId
+    ) {
+      state.controlArmed = false
+      return false
+    }
+    state.controlArmed = true
+    return true
+  }
+
+  return {
+    state,
+    lifecycle,
+    connect,
+    disconnect,
+    reconcileStatus,
+    markEndpointChanged,
+    armControl,
+    releaseControl,
+    waitForTeardown: () => teardownPromise ?? Promise.resolve(),
+    onInvalidateSessionData(cb: () => void) {
+      invalidateCallbacks.add(cb)
+      return () => invalidateCallbacks.delete(cb)
+    },
+    onSessionTeamChange(cb: (team: Team | null) => void) {
+      teamChangeCallbacks.add(cb)
+      return () => teamChangeCallbacks.delete(cb)
+    },
+    onConnectionStateChange(
+      cb: (snapshot: {
+        status: MqttUiStatus
+        connected: boolean
+        activeClientId: string | null
+        reconnectAttempt: number
+      }) => void
+    ) {
+      connectionStateCallbacks.add(cb)
+      return () => connectionStateCallbacks.delete(cb)
+    },
+    onReleaseControl(cb: () => void) {
+      releaseControlCallbacks.add(cb)
+      return () => releaseControlCallbacks.delete(cb)
+    },
+    dispose() {
+      if (disposed) return
+      disposed = true
+      stopRuleSwitchSubscription()
+      releaseControl()
+      lifecycle.dispose()
+    }
+  }
+}
+
+export const mqttSessionController = createMqttSessionController()

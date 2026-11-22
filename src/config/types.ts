@@ -174,5 +174,5 @@ export interface GlobalState {
   /** UDP 流状态 */
   udpStreamStatus: 'disconnected' | 'connecting' | 'connected' | 'error'
   /** MQTT 连接状态 */
-  mqttStatus: 'disconnected' | 'connecting' | 'connected' | 'error'
+  mqttStatus: 'disconnected' | 'connecting' | 'reconnecting' | 'connected' | 'error'
 }

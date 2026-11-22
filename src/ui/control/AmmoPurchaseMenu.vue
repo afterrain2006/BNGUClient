@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
+import { competitionRuleManager } from '@/app/competitionRules'
 
 interface Props {
   currentAmmo: number // 当前弹量
@@ -7,6 +8,9 @@ interface Props {
 }
 
 const props = defineProps<Props>()
+const isCommandEnabled = computed(() =>
+  competitionRuleManager.isActiveRuleCommandEnabled('CommonCommand')
+)
 
 const emit = defineEmits<{
   (e: 'purchase', amount: number): void
@@ -31,6 +35,7 @@ const actualPurchaseAmount = computed(() => {
 
 // 处理选项点击（双击确认）
 function handleOptionClick(amount: number): void {
+  if (!isCommandEnabled.value) return
   const now = Date.now()
   const isDoubleClick = lastClickedAmount.value === amount && now - lastClickTime.value < 400
 
@@ -102,14 +107,14 @@ function closeMenu(): void {
             class="purchase-option"
             :class="{
               selected: selectedAmount === amount,
-              unavailable: exchangeableAmmo <= 0,
-              partial: amount > exchangeableAmmo && exchangeableAmmo > 0
+              unavailable: !isCommandEnabled || exchangeableAmmo <= 0,
+              partial: isCommandEnabled && amount > exchangeableAmmo && exchangeableAmmo > 0
             }"
-            :disabled="exchangeableAmmo <= 0"
+            :disabled="!isCommandEnabled || exchangeableAmmo <= 0"
             @click="handleOptionClick(amount)"
           >
             <span class="option-amount">{{ amount }}</span>
-            <span v-if="amount > exchangeableAmmo && exchangeableAmmo > 0" class="option-actual">
+            <span v-if="isCommandEnabled && amount > exchangeableAmmo && exchangeableAmmo > 0" class="option-actual">
               → {{ exchangeableAmmo }}
             </span>
           </button>
@@ -117,7 +122,10 @@ function closeMenu(): void {
 
         <!-- 操作提示 -->
         <div class="purchase-hint">
-          <span v-if="exchangeableAmmo <= 0" class="hint-warning"> ⚠ 无可兑换弹丸 </span>
+          <span v-if="!isCommandEnabled" class="hint-warning">
+            ⚠ RMUC 2027 下弹丸兑换指令仅指挥端可用且待实机核实，当前禁用入口
+          </span>
+          <span v-else-if="exchangeableAmmo <= 0" class="hint-warning"> ⚠ 无可兑换弹丸 </span>
           <span v-else-if="selectedAmount">
             双击确认购买 <strong>{{ actualPurchaseAmount }}</strong> 发弹丸
           </span>

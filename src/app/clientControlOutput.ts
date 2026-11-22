@@ -1,14 +1,39 @@
 import { mqttAdapter } from '@/communication/mqtt/mqttAdapter'
-import { createRm2026ControlRule } from '@rules/rm2026'
 import type { MqttControlRule } from '@core/rules/types'
 import { createControlSender } from '@/communication/control/controlSender'
+import { mqttSessionController } from '@/app/rm2026RuleLifecycle'
+import { competitionRuleManager } from '@/app/competitionRules'
+
+export function createActiveCompetitionControlRule(
+  manager: Pick<typeof competitionRuleManager, 'activeRule' | 'state'> = competitionRuleManager
+): MqttControlRule {
+  const initialControlRule = manager.activeRule.value.createControlRule()
+  return {
+    inputPolicy: initialControlRule.inputPolicy,
+    async encode(input) {
+      const epochBeforeEncode = manager.state.sessionEpoch
+      const activeControlRule = manager.activeRule.value.createControlRule()
+      const messages = await activeControlRule.encode(input)
+      // Drop in-flight control frames if rule or operator position switched during encoding.
+      if (manager.state.sessionEpoch !== epochBeforeEncode) {
+        return []
+      }
+      return messages
+    }
+  }
+}
 
 // The composition point for switching the control protocol; UI stays unchanged.
-export function createClientControlOutput(rule: MqttControlRule = createRm2026ControlRule()) {
+export function createClientControlOutput(rule: MqttControlRule = createActiveCompetitionControlRule()) {
   let lastErrorAt = 0
   const sender = createControlSender({
     rule,
-    publish: message => mqttAdapter.publishRaw(message.topic, message.payload, message),
+    publish: message => {
+      const connection = mqttSessionController.state.connectionStamp
+      return connection
+        ? mqttAdapter.publishRaw(message.topic, message.payload, connection, message)
+        : Promise.resolve(false)
+    },
     onError(error) {
       const now = Date.now()
       if (now - lastErrorAt < 1000) return

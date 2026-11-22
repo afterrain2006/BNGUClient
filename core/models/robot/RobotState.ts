@@ -69,6 +69,7 @@ export interface RobotModuleState {
   capacitor?: RobotModuleAvailability
   mainController?: RobotModuleAvailability
   laserDetectionModule?: RobotModuleAvailability
+  modular42mm?: RobotModuleAvailability
 }
 
 export interface RobotState {

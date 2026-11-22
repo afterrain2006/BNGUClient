@@ -74,6 +74,13 @@ export const useRobotStore = defineStore('robot', () => {
     }
   }
 
+  function clearSession(): void {
+    invalidateSessionFreshness()
+    for (const key of Object.keys(robots)) {
+      delete robots[Number(key)]
+    }
+  }
+
   function applyUpdate(update: RobotUpdate): void {
     if (!Number.isInteger(update.robotId) || update.robotId <= 0) {
       console.warn('[Robot Store] cannot apply update with invalid robotId')
@@ -132,6 +139,7 @@ export const useRobotStore = defineStore('robot', () => {
     if (modules?.capacitor !== undefined) robot.modules.capacitor = modules.capacitor
     if (modules?.mainController !== undefined) robot.modules.mainController = modules.mainController
     if (modules?.laserDetectionModule !== undefined) robot.modules.laserDetectionModule = modules.laserDetectionModule
+    if (modules?.modular42mm !== undefined) robot.modules.modular42mm = modules.modular42mm
 
     if (modules && Object.values(modules).some(status => status !== undefined)) {
       robot.modulesUpdatedAt = updatedAt
@@ -164,6 +172,7 @@ export const useRobotStore = defineStore('robot', () => {
     getOrCreateRobot,
     removeRobot,
     invalidateSessionFreshness,
+    clearSession,
     applyUpdate
   }
 })

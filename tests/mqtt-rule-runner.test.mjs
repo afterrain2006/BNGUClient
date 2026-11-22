@@ -107,3 +107,33 @@ test('runner dispatches robot, match and custom updates through one ingress call
     assert.equal(robotUpdates.length, 1)
   } finally { stop(); delete globalThis.__mqttRunnerTest; delete globalThis.window }
 })
+
+test('delayed batches cannot cross a season switch or an automatic reconnect', async () => {
+  const updates = []
+  globalThis.__mqttRunnerTest = { store: { applyUpdate(update) { updates.push(update) } } }
+  const session = globalThis.__mqttRunnerTest
+  const current = { sessionId: 2, connectionRevision: 7 }
+  const stop = await startMqttRule({
+    handle() { return [{ robotId: 1, combat: { currentHealth: 123 } }] },
+    reset() {}
+  }, current)
+  try {
+    const packet = { topic: 'RobotDynamicStatus', payload: new Uint8Array() }
+    session.message(packet, { sessionId: 1, connectionRevision: 7 })
+    session.message(packet, { sessionId: 2, connectionRevision: 5 })
+    assert.equal(updates.length, 0)
+    assert.equal(session.received, undefined)
+
+    session.status({ sessionId: 1, revision: 9, connected: false })
+    session.message(packet, current)
+    assert.equal(updates.length, 1)
+    assert.equal(session.received, 1)
+
+    session.status({ sessionId: 2, revision: 10, connected: false })
+    session.message(packet, current)
+    assert.equal(updates.length, 1)
+  } finally {
+    stop()
+    delete globalThis.__mqttRunnerTest
+  }
+})

@@ -4,13 +4,24 @@ import path from 'node:path';
 import protobuf from 'protobufjs';
 
 const repoRoot = process.cwd();
-const jsonPath = path.join(repoRoot, 'rules', 'rm2026', 'generated', 'mqtt-proto.json');
-const protoJson = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
-const root = protobuf.Root.fromJSON(protoJson);
+const ruleIds = ['rm2026', 'rm2027'];
+const rootsByRule = new Map();
+const messagesByRule = new Map();
+const allMessagesSet = new Set();
 
-const allMessages = Object.keys(protoJson.nested);
-console.log(`[proto] ${allMessages.length} messages available in flat namespace:`);
-console.log('   ' + allMessages.join(', '));
+for (const ruleId of ruleIds) {
+  const jsonPath = path.join(repoRoot, 'rules', ruleId, 'generated', 'mqtt-proto.json');
+  const protoJson = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+  const root = protobuf.Root.fromJSON(protoJson);
+  const messages = Object.keys(protoJson.nested);
+  rootsByRule.set(ruleId, root);
+  messagesByRule.set(ruleId, messages);
+  for (const m of messages) allMessagesSet.add(m);
+  console.log(`[proto:${ruleId}] ${messages.length} messages available in flat namespace:`);
+  console.log('   ' + messages.join(', '));
+}
+
+const allMessages = [...allMessagesSet];
 
 // Scan source files for topic/messageType usages
 function walk(dir) {
@@ -60,10 +71,19 @@ console.log(`\n[scan] Found ${used.size} unique topic/messageType literals:\n`);
 const missing = [];
 const ok = [];
 for (const [name, files] of used) {
-  try {
-    root.lookupType(name);
+  let found = false;
+  for (const root of rootsByRule.values()) {
+    try {
+      root.lookupType(name);
+      found = true;
+      break;
+    } catch {
+      // try next rule root
+    }
+  }
+  if (found) {
     ok.push(name);
-  } catch {
+  } else {
     // It may not be an actual proto type (e.g., a generic topic path). Only flag if
     // it looks like a proto type name (PascalCase without separators).
     if (/^[A-Z][A-Za-z0-9]+$/.test(name)) {
@@ -90,20 +110,23 @@ if (unused.length) {
   console.log('   ' + unused.join(', '));
 }
 
-// Verify DEFAULT_MQTT_CONFIG.topics (subscriptions) all resolve to proto types.
-const constantsPath = path.join(repoRoot, 'rules', 'rm2026', 'defaults.ts');
-if (fs.existsSync(constantsPath)) {
-  const text = fs.readFileSync(constantsPath, 'utf8');
-  const defaultConfigMatch = text.match(/DEFAULT_MQTT_CONFIG[\s\S]*?topics:\s*\[([\s\S]*?)\]/);
-  if (defaultConfigMatch) {
-    const topicList = [...defaultConfigMatch[1].matchAll(/['"]([A-Za-z_][A-Za-z0-9_]*)['"]/g)].map((m) => m[1]);
-    const missingSubs = topicList.filter((t) => !allMessages.includes(t));
-    console.log(`\n[subscriptions] DEFAULT_MQTT_CONFIG.topics: ${topicList.length} entries`);
-    if (missingSubs.length) {
-      console.log(`   MISSING proto types: ${missingSubs.join(', ')}`);
-      process.exitCode = 1;
-    } else {
-      console.log('   All subscription topics resolve to proto types ✅');
+// Verify DEFAULT_MQTT_CONFIG.topics (subscriptions) all resolve to proto types for each rule.
+for (const ruleId of ruleIds) {
+  const constantsPath = path.join(repoRoot, 'rules', ruleId, 'defaults.ts');
+  const ruleMessages = messagesByRule.get(ruleId) ?? [];
+  if (fs.existsSync(constantsPath)) {
+    const text = fs.readFileSync(constantsPath, 'utf8');
+    const defaultConfigMatch = text.match(/DEFAULT_MQTT_CONFIG[\s\S]*?topics:\s*\[([\s\S]*?)\]/);
+    if (defaultConfigMatch) {
+      const topicList = [...defaultConfigMatch[1].matchAll(/['"]([A-Za-z_][A-Za-z0-9_]*)['"]/g)].map((m) => m[1]);
+      const missingSubs = topicList.filter((t) => !ruleMessages.includes(t));
+      console.log(`\n[subscriptions:${ruleId}] DEFAULT_MQTT_CONFIG.topics: ${topicList.length} entries`);
+      if (missingSubs.length) {
+        console.log(`   MISSING proto types: ${missingSubs.join(', ')}`);
+        process.exitCode = 1;
+      } else {
+        console.log(`   All ${ruleId} subscription topics resolve to proto types ✅`);
+      }
     }
   }
 }

@@ -7,19 +7,19 @@
  * - 工程: 装配菜单
  * - 无人机: 空中支援/飞镖
  */
-import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { useTelemetryView } from '@/telemetry/useTelemetryView'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { competitionRuleManager } from '@/app/competitionRules'
 
 const props = withDefaults(defineProps<{ enabled?: boolean }>(), { enabled: true })
-
-const telemetry = useTelemetryView()
 
 const emit = defineEmits<{
   (e: 'action', action: string, params?: Record<string, unknown>): void
 }>()
 
-// 当前机器人 ID
-const currentRobotId = computed(() => telemetry.currentRobotId)
+const isRm2027 = computed(() => competitionRuleManager.state.activeRuleId === 'rm2027')
+
+// 实际操控机器人 ID（由操控位置决定，不受「查看机器人」切换影响）
+const currentRobotId = computed(() => competitionRuleManager.activeOperatorPosition.value?.robotId ?? 0)
 
 // 机器人类型（1=英雄, 2=工程, 3/4/5=步兵, 6=无人机, 7=哨兵）
 const robotType = computed(() => {
@@ -85,10 +85,21 @@ const kKeyDescription = computed(() => {
   }
 })
 
-// 是否显示 K 键提示
+// 是否显示 K 键提示（RMUC 2027 下对应特殊指令已移除或待实机核实，禁用入口）
 const showKKeyHint = computed(() => {
+  if (isRm2027.value) return false
   // 哨兵没有 K 键功能
   return robotType.value >= 1 && robotType.value <= 6 && robotType.value !== 7
+})
+
+watch(isRm2027, (rm2027) => {
+  if (rm2027) {
+    isDeployed.value = false
+    isAssemblyMenuOpen.value = false
+    isAssembling.value = false
+    isAirSupporting.value = false
+    isDartTargeting.value = false
+  }
 })
 
 // 处理 K 键按下
@@ -181,6 +192,7 @@ function selectDifficulty(difficulty: 1 | 2 | 3 | 4): void {
 // 键盘事件处理
 function handleKeyDown(event: KeyboardEvent): void {
   if (!props.enabled || event.repeat) return
+  if (isRm2027.value) return
   // 如果在输入框中，忽略
   if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
     return

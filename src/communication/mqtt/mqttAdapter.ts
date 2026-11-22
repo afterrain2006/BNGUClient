@@ -8,6 +8,17 @@ export interface MqttStatus {
   reconnectAttempt?: number
   clientId: string | null
   revision: number
+  sessionId?: number
+}
+
+export interface MqttConnectionStamp {
+  sessionId: number
+  connectionRevision: number
+}
+
+export function getMqttConnectionStamp(status: MqttStatus): MqttConnectionStamp | null {
+  if (typeof status.sessionId !== 'number' || !Number.isSafeInteger(status.sessionId) || status.sessionId <= 0) return null
+  return { sessionId: status.sessionId, connectionRevision: status.revision }
 }
 
 export interface MqttPublishOptions {
@@ -18,6 +29,12 @@ export interface MqttPublishOptions {
 type TauriRawMqttMessage = {
   topic: string
   payload: unknown
+}
+
+type TauriMqttMessageBatch = {
+  sessionId: number
+  revision: number
+  messages: TauriRawMqttMessage[]
 }
 
 function normalizePayload(payload: unknown): Uint8Array {
@@ -77,10 +94,12 @@ export const mqttAdapter = {
   async publishRaw(
     topic: string,
     payload: Uint8Array,
+    connection: MqttConnectionStamp,
     options: MqttPublishOptions = {}
   ): Promise<boolean> {
     return await invoke<boolean>('mqtt_publish_raw', {
       data: {
+        ...connection,
         topic,
         payload: Array.from(payload),
         qos: options.qos ?? 1,
@@ -103,32 +122,13 @@ export const mqttAdapter = {
   },
 
   async onMessage(
-    handler: (message: RawMqttMessage) => void
+    handler: (message: RawMqttMessage, connection: MqttConnectionStamp) => void
   ): Promise<UnlistenFn> {
-    const unlistenSingle = await listen<TauriRawMqttMessage>(
-      'mqtt-message',
-      event => {
-        handler(normalizeMessage(event.payload))
+    return await listen<TauriMqttMessageBatch>('mqtt-message-batch', ({ payload }) => {
+      const connection = { sessionId: payload.sessionId, connectionRevision: payload.revision }
+      for (const message of payload.messages) {
+        handler(normalizeMessage(message), connection)
       }
-    )
-
-    try {
-      const unlistenBatch = await listen<TauriRawMqttMessage[]>(
-        'mqtt-message-batch',
-        event => {
-          for (const message of event.payload) {
-            handler(normalizeMessage(message))
-          }
-        }
-      )
-
-      return () => {
-        unlistenSingle()
-        unlistenBatch()
-      }
-    } catch (error) {
-      unlistenSingle()
-      throw error
-    }
+    })
   }
 }

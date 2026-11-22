@@ -6,8 +6,7 @@ import { createApp, watch } from 'vue'
 import App from '@/app/App.vue'
 import pinia from '@/state'
 import { addLog } from '@/state/ui/log'
-import { startMqttRule } from '@/communication/mqtt/mqttRuleRunner'
-import { createRm2026RuleLifecycle } from '@/app/rm2026RuleLifecycle'
+import { mqttSessionController } from '@/app/rm2026RuleLifecycle'
 import { mqttAdapter } from '@/communication/mqtt/mqttAdapter'
 import { useRobotStore } from '@/state/telemetry/robotStore'
 import { useMatchStore } from '@/state/telemetry/matchStore'
@@ -17,21 +16,35 @@ import type { UnlistenFn } from '@tauri-apps/api/event'
 
 let stopMqttStatus: UnlistenFn | undefined
 let mqttRuleDisposed = false
-const rm2026RuleLifecycle = createRm2026RuleLifecycle(
-  startMqttRule,
-  () => {
-    useRobotStore(pinia).invalidateSessionFreshness()
-    useMatchStore(pinia).reset()
-    useCustomDataStore(pinia).clear()
-  },
-  team => { useConnectionStore(pinia).perspectiveTeam = team }
-)
+
+const stopInvalidateSub = mqttSessionController.onInvalidateSessionData(() => {
+  useRobotStore(pinia).clearSession()
+  useMatchStore(pinia).reset()
+  useCustomDataStore(pinia).clear()
+  useConnectionStore(pinia).resetSession()
+})
+
+const stopTeamSub = mqttSessionController.onSessionTeamChange(team => {
+  useConnectionStore(pinia).perspectiveTeam = team
+})
+
+const stopConnSub = mqttSessionController.onConnectionStateChange(snapshot => {
+  const connectionStore = useConnectionStore(pinia)
+  connectionStore.connected = snapshot.connected
+  connectionStore.activeClientId = snapshot.connected ? snapshot.activeClientId : null
+  if (!snapshot.connected) {
+    connectionStore.perspectiveTeam = null
+  }
+})
 
 import.meta.hot?.dispose(() => {
   mqttRuleDisposed = true
   stopMqttStatus?.()
   stopMqttStatus = undefined
-  rm2026RuleLifecycle.dispose()
+  stopInvalidateSub()
+  stopTeamSub()
+  stopConnSub()
+  mqttSessionController.dispose()
 })
 
 function observeRobotStateInDev(): void {
@@ -105,28 +118,21 @@ async function bootstrap(): Promise<void> {
   console.log(`[startup] vue mounted in ${(performance.now() - startupAt).toFixed(1)}ms`)
 
   try {
-    const connectionStore = useConnectionStore(pinia)
-    let lastConnectionRevision = -1
-    const reconcileStatus = (status: Awaited<ReturnType<typeof mqttAdapter.getStatus>>) => {
-      if (!Number.isSafeInteger(status.revision) || status.revision <= lastConnectionRevision) return
-      lastConnectionRevision = status.revision
-      connectionStore.connected = status.connected
-      connectionStore.activeClientId = status.connected ? status.clientId : null
-      rm2026RuleLifecycle.reconcile(status)
-    }
-    const unlisten = await mqttAdapter.onStatus(reconcileStatus)
+    const unlisten = await mqttAdapter.onStatus(status => {
+      mqttSessionController.reconcileStatus(status)
+    })
     if (mqttRuleDisposed) {
       unlisten()
     } else {
       stopMqttStatus = unlisten
       try {
-        reconcileStatus(await mqttAdapter.getStatus())
+        mqttSessionController.reconcileStatus(await mqttAdapter.getStatus())
       } catch (error) {
         console.warn('[startup] MQTT status snapshot unavailable', error)
       }
     }
   } catch (error) {
-    console.warn('[startup] RM2026 MQTT status listener unavailable', error)
+    console.warn('[startup] Competition Rule MQTT status listener unavailable', error)
   }
 
   // Signal the Rust side to reveal the window now that the UI is mounted,

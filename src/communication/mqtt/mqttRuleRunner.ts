@@ -1,5 +1,5 @@
 import type { UnlistenFn } from '@tauri-apps/api/event'
-import { mqttAdapter } from '@/communication/mqtt/mqttAdapter'
+import { mqttAdapter, type MqttConnectionStamp } from '@/communication/mqtt/mqttAdapter'
 import type { MqttRule } from '@core/rules/types'
 import { useRobotStore } from '@/state/telemetry/robotStore'
 import { useMatchStore } from '@/state/telemetry/matchStore'
@@ -7,7 +7,10 @@ import { useConnectionStore } from '@/state/telemetry/connectionStore'
 import { useCustomDataStore } from '@/state/telemetry/customDataStore'
 import { createCustomDataInput } from '@/communication/custom-data/customDataInput'
 
-export async function startMqttRule(rule: MqttRule): Promise<UnlistenFn> {
+export async function startMqttRule(
+  rule: MqttRule,
+  connection: MqttConnectionStamp | null = null
+): Promise<UnlistenFn> {
   const robotStore = useRobotStore()
   const matchStore = useMatchStore()
   const connectionStore = useConnectionStore()
@@ -20,7 +23,8 @@ export async function startMqttRule(rule: MqttRule): Promise<UnlistenFn> {
   let acceptingMessages = true
 
   const unlistenStatus = await mqttAdapter.onStatus(status => {
-    acceptingMessages = status.connected
+    if (connection && (status.sessionId !== connection.sessionId || status.revision < connection.connectionRevision)) return
+    acceptingMessages = Boolean(status.connected) && connectionStore.connected !== false
     if (!status.connected) {
       rule.reset()
       customInput.reset()
@@ -28,8 +32,10 @@ export async function startMqttRule(rule: MqttRule): Promise<UnlistenFn> {
   })
 
   try {
-    const unlistenMessage = await mqttAdapter.onMessage(message => {
-      if (!acceptingMessages) return
+    const unlistenMessage = await mqttAdapter.onMessage((message, source) => {
+      if (!acceptingMessages || connectionStore.connected === false) return
+      if (connection && (source?.sessionId !== connection.sessionId ||
+        source.connectionRevision !== connection.connectionRevision)) return
       connectionStore.recordMessage()
 
       try {

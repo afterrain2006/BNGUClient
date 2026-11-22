@@ -1,7 +1,8 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Buffer } from 'buffer';
-import { encodeRm2026Command } from '@rules/rm2026';
+import { competitionRuleManager } from '@/app/competitionRules';
+import { mqttSessionController } from '@/app/rm2026RuleLifecycle';
 import { version as clientVersion } from '../../package.json';
 
 type CommandResult = {
@@ -157,10 +158,12 @@ function dispatchChannelFrame(raw: unknown, generation: number): void {
 }
 
 type MqttStatusPayload = {
-  status: 'disconnected' | 'connecting' | 'connected' | 'error';
+  status: 'disconnected' | 'connecting' | 'reconnecting' | 'connected' | 'error';
   connected: boolean;
+  reconnectAttempt?: number;
   clientId: string | null;
   revision: number;
+  sessionId?: number;
 };
 
 function normalizeMqttStatusPayload(payload: unknown): MqttStatusPayload {
@@ -169,6 +172,7 @@ function normalizeMqttStatusPayload(payload: unknown): MqttStatusPayload {
     const status =
       typedPayload.status === 'connected' ||
       typedPayload.status === 'connecting' ||
+      typedPayload.status === 'reconnecting' ||
       typedPayload.status === 'error' ||
       typedPayload.status === 'disconnected'
         ? typedPayload.status
@@ -179,6 +183,13 @@ function normalizeMqttStatusPayload(payload: unknown): MqttStatusPayload {
     return {
       status,
       connected: Boolean(typedPayload.connected ?? (status === 'connected')),
+      reconnectAttempt:
+        typeof typedPayload.reconnectAttempt === 'number' && Number.isFinite(typedPayload.reconnectAttempt)
+          ? typedPayload.reconnectAttempt
+          : 0,
+      sessionId: typeof typedPayload.sessionId === 'number' && Number.isSafeInteger(typedPayload.sessionId)
+        ? typedPayload.sessionId
+        : undefined,
       clientId: typeof typedPayload.clientId === 'string' ? typedPayload.clientId : null,
       revision: typeof typedPayload.revision === 'number' && Number.isSafeInteger(typedPayload.revision)
         ? typedPayload.revision
@@ -189,6 +200,7 @@ function normalizeMqttStatusPayload(payload: unknown): MqttStatusPayload {
   return {
     status: Boolean(payload) ? 'connected' : 'disconnected',
     connected: Boolean(payload),
+    reconnectAttempt: 0,
     clientId: null,
     revision: 0
   };
@@ -427,12 +439,22 @@ const api: any = {
     disconnect: async () => await invoke('mqtt_disconnect'),
     publish: async (data: any) => {
       try {
-        const payload = await encodeRm2026Command(
+        const connection = mqttSessionController.state.connectionStamp;
+        if (!connection) return { success: false, error: 'MQTT 未连接' };
+        const epochBeforeEncode = competitionRuleManager.state.sessionEpoch;
+        const payload = await competitionRuleManager.encodeActiveRuleCommand(
           data.messageType || data.topic,
           data.payload ?? {}
         );
+        if (competitionRuleManager.state.sessionEpoch !== epochBeforeEncode) {
+          return {
+            success: false,
+            error: '规则或操控位置已切换，旧会话指令已取消'
+          };
+        }
         const result = await invoke('mqtt_publish', {
           data: {
+            ...connection,
             topic: data.topic,
             payload: Array.from(payload),
             qos: data.qos ?? 1,
@@ -450,6 +472,8 @@ const api: any = {
     },
     publishRaw: async (data: any) => {
       try {
+        const connection = mqttSessionController.state.connectionStamp;
+        if (!connection) return { success: false, error: 'MQTT 未连接' };
         const payloadBytes = data.payload instanceof Uint8Array
           ? Array.from(data.payload)
           : Array.isArray(data.payload)
@@ -457,6 +481,7 @@ const api: any = {
             : Array.from(normalizeBinaryPayload(data.payload));
         const result = await invoke('mqtt_publish_raw', {
           data: {
+            ...connection,
             topic: data.topic,
             payload: payloadBytes,
             qos: data.qos ?? 1,

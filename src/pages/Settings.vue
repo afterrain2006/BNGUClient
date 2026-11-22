@@ -8,6 +8,80 @@
 
     <!-- 可滚动内容区域 -->
     <div class="settings-container">
+      <!-- 比赛规则 -->
+      <div class="settings-section">
+        <div class="section-header">
+          <div class="section-icon rule">
+            <svg
+              width="22"
+              height="22"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+            >
+              <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
+              <path d="M2 17l10 5 10-5"></path>
+              <path d="M2 12l10 5 10-5"></path>
+            </svg>
+          </div>
+          <div>
+            <h3 class="section-title">比赛规则</h3>
+            <p class="section-desc">
+              选择赛季协议与规则（默认 RMUC 2027，两套规则各自独立记住操控位置）
+            </p>
+          </div>
+        </div>
+
+        <div class="rule-cards">
+          <button
+            v-for="rule in COMPETITION_RULE_LIST"
+            :key="rule.id"
+            type="button"
+            class="rule-card"
+            :class="{ active: activeRuleId === rule.id }"
+            @click="handleSelectRule(rule.id)"
+          >
+            <div class="rule-card-header">
+              <span class="rule-card-title">{{ rule.label }}</span>
+              <span v-if="activeRuleId === rule.id" class="rule-badge active">当前使用</span>
+              <span v-else-if="rule.id === 'rm2027'" class="rule-badge">默认</span>
+            </div>
+            <div class="rule-card-meta">
+              <span class="rule-meta-label">已记住操控位置：</span>
+              <span
+                v-if="positionsByRule[rule.id]"
+                class="rule-meta-value"
+              >
+                {{ positionsByRule[rule.id]?.displayLabel }}（ID {{ positionsByRule[rule.id]?.robotId }}）
+              </span>
+              <span v-else class="rule-meta-empty">未选择操控位置</span>
+            </div>
+          </button>
+        </div>
+
+        <div
+          v-if="!activeOperatorPosition"
+          class="rule-status-banner warning"
+        >
+          <span>
+            当前规则（{{ activeRule.label }}）尚未选择有效的操控位置。请前往驾驶舱「连接配置 → 机器人」先选红方或蓝方，再选当前规则支持的岗位。
+          </span>
+        </div>
+        <div
+          v-else
+          class="rule-status-banner ok"
+        >
+          <span>
+            当前生效：{{ activeRule.label }} · 操控位置：{{ activeOperatorPosition.displayLabel }}（连接机器人 ID: {{ activeOperatorPosition.clientId }}）
+          </span>
+        </div>
+
+        <div v-if="ruleSwitchNotice" class="rule-status-banner notice">
+          <span>{{ ruleSwitchNotice }}</span>
+        </div>
+      </div>
+
       <!-- 窗口设置 -->
       <div class="settings-section">
         <div class="section-header">
@@ -153,14 +227,50 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import Versions from '@/ui/common/Versions.vue'
 import ConfirmationDialog from '@/ui/common/ConfirmationDialog.vue'
 import { useDashboardStore } from '@/state'
+import { useConnectionStore } from '@/state/telemetry/connectionStore'
+import { mqttSessionController } from '@/app/rm2026RuleLifecycle'
+import {
+  COMPETITION_RULE_LIST,
+  competitionRuleManager,
+  type CompetitionRuleId
+} from '@/app/competitionRules'
 
 const dashboardStore = useDashboardStore()
 const { isDebugMode } = storeToRefs(dashboardStore)
+const connectionStore = useConnectionStore()
+
+const activeRuleId = computed(() => competitionRuleManager.state.activeRuleId)
+const activeRule = computed(() => competitionRuleManager.activeRule.value)
+const activeOperatorPosition = computed(() => competitionRuleManager.activeOperatorPosition.value)
+const positionsByRule = computed(() => competitionRuleManager.state.positionsByRule)
+const ruleSwitchNotice = ref('')
+
+const handleSelectRule = (ruleId: CompetitionRuleId): void => {
+  const sessionStatus = mqttSessionController.state.status
+  const wasActiveSession =
+    connectionStore.connected ||
+    sessionStatus === 'connected' ||
+    sessionStatus === 'connecting' ||
+    sessionStatus === 'reconnecting' ||
+    mqttSessionController.state.teardownInProgress
+  const changed = competitionRuleManager.selectCompetitionRule(ruleId)
+  if (!changed) return
+
+  const targetRule = competitionRuleManager.activeRule.value
+  const targetPos = competitionRuleManager.activeOperatorPosition.value
+  if (wasActiveSession) {
+    ruleSwitchNotice.value = `已切换为 ${targetRule.label}：已退出操控、断开旧连接并清除旧会话状态。请确认操控位置后手动重新连接，重连后需手动启用操控。`
+  } else if (!targetPos) {
+    ruleSwitchNotice.value = `已切换为 ${targetRule.label}：当前规则尚无已保存的有效操控位置，请在连接配置 → 机器人页选择。`
+  } else {
+    ruleSwitchNotice.value = `已切换为 ${targetRule.label}，已恢复该规则操控位置：${targetPos.displayLabel}（ID ${targetPos.robotId}）。`
+  }
+}
 
 const isExitDialogVisible = ref(false)
 const F11_STORAGE_KEY = 'bnguclient.f11Enabled'
@@ -273,6 +383,11 @@ const handleExitCancel = (): void => {
   flex-shrink: 0;
 }
 
+.section-icon.rule {
+  background: linear-gradient(135deg, rgba(59, 130, 246, 0.22), rgba(37, 99, 235, 0.22));
+  color: #60a5fa;
+}
+
 .section-icon.window {
   background: linear-gradient(135deg, rgba(251, 191, 36, 0.2), rgba(245, 158, 11, 0.2));
   color: #fbbf24;
@@ -303,6 +418,111 @@ const handleExitCancel = (): void => {
   font-size: 13px;
   color: rgba(255, 255, 255, 0.4);
   margin: 2px 0 0 0;
+}
+
+/* 比赛规则选择卡片 */
+.rule-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 14px;
+}
+
+.rule-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 16px 18px;
+  background: rgba(0, 0, 0, 0.25);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  color: #fff;
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.2s;
+}
+
+.rule-card:hover {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.rule-card.active {
+  background: rgba(59, 130, 246, 0.12);
+  border-color: rgba(59, 130, 246, 0.55);
+  box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.25);
+}
+
+.rule-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 8px;
+}
+
+.rule-card-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: #fff;
+}
+
+.rule-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.rule-badge.active {
+  background: rgba(59, 130, 246, 0.25);
+  color: #93c5fd;
+}
+
+.rule-card-meta {
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.65);
+}
+
+.rule-meta-label {
+  color: rgba(255, 255, 255, 0.45);
+}
+
+.rule-meta-value {
+  color: rgba(255, 255, 255, 0.92);
+  font-weight: 500;
+}
+
+.rule-meta-empty {
+  color: #fbbf24;
+}
+
+.rule-status-banner {
+  margin-top: 14px;
+  padding: 12px 16px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.rule-status-banner.warning {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fcd34d;
+}
+
+.rule-status-banner.ok {
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  color: #6ee7b7;
+}
+
+.rule-status-banner.notice {
+  background: rgba(59, 130, 246, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.3);
+  color: #93c5fd;
 }
 
 /* Toggle 开关 */

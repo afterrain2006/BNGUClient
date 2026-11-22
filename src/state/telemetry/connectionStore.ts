@@ -12,5 +12,12 @@ export const useConnectionStore = defineStore('connection', () => {
     messagesReceived.value += 1
     lastMessageTime.value = Date.now()
   }
-  return { connected, activeClientId, perspectiveTeam, messagesReceived, lastMessageTime, recordMessage }
+  function resetSession(): void {
+    connected.value = false
+    activeClientId.value = null
+    perspectiveTeam.value = null
+    messagesReceived.value = 0
+    lastMessageTime.value = 0
+  }
+  return { connected, activeClientId, perspectiveTeam, messagesReceived, lastMessageTime, recordMessage, resetSession }
 })

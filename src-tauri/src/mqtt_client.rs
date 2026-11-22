@@ -1,18 +1,22 @@
 pub mod local_broker;
 mod poll;
+#[cfg(test)]
+mod tests;
 
 use poll::poll_with_batch;
 
-use rumqttc::{AsyncClient, Event, Incoming, LastWill, MqttOptions, QoS};
+use rumqttc::{
+    AsyncClient, Event, EventLoop, Incoming, LastWill, MqttOptions, QoS, SubscribeFilter,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::oneshot;
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::warn;
 
 const MQTT_MESSAGE_BATCH_MAX_LEN: usize = 64;
 const MQTT_MESSAGE_BATCH_INTERVAL_MS: u64 = 16;
@@ -27,6 +31,7 @@ pub struct MqttStatusPayload {
     pub reconnect_attempt: u32,
     pub client_id: Option<String>,
     pub revision: u64,
+    pub session_id: u64,
 }
 
 impl Default for MqttStatusPayload {
@@ -37,6 +42,7 @@ impl Default for MqttStatusPayload {
             reconnect_attempt: 0,
             client_id: None,
             revision: 0,
+            session_id: 0,
         }
     }
 }
@@ -92,29 +98,125 @@ pub struct MqttStats {
     pub reconnect_attempts: AtomicU64,
 }
 
+#[derive(Clone, Default)]
 pub struct MqttState {
-    pub client: Arc<Mutex<Option<AsyncClient>>>,
-    pub status: Arc<Mutex<MqttStatusPayload>>,
-    pub subscriptions: Arc<Mutex<BTreeSet<String>>>,
-    pub listen_task: Arc<Mutex<Option<JoinHandle<()>>>>,
-    pub abort_handle: Arc<Notify>,
-    pub stats: Arc<MqttStats>,
+    connection: Arc<Mutex<Connection>>,
+    transitions: Arc<AsyncMutex<()>>,
+    stats: Arc<MqttStats>,
 }
 
-impl Default for MqttState {
-    fn default() -> Self {
-        Self {
-            client: Arc::new(Mutex::new(None)),
-            status: Arc::new(Mutex::new(MqttStatusPayload::default())),
-            subscriptions: Arc::new(Mutex::new(BTreeSet::new())),
-            listen_task: Arc::new(Mutex::new(None)),
-            abort_handle: Arc::new(Notify::new()),
-            stats: Arc::new(MqttStats::default()),
-        }
+#[derive(Default)]
+struct Connection {
+    status: MqttStatusPayload,
+    session: Option<Session>,
+}
+
+struct Session {
+    client: AsyncClient,
+    task: JoinHandle<()>,
+    subscriptions: BTreeSet<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageBatch {
+    session_id: u64,
+    revision: u64,
+    messages: Vec<MqttMessagePayload>,
+}
+
+trait MqttEvents: Clone + Send + Sync + 'static {
+    fn status(&self, status: &MqttStatusPayload);
+    fn messages(&self, batch: MessageBatch);
+}
+
+impl MqttEvents for AppHandle {
+    fn status(&self, status: &MqttStatusPayload) {
+        let _ = self.emit("mqtt-status", status);
+    }
+
+    fn messages(&self, batch: MessageBatch) {
+        let _ = self.emit("mqtt-message-batch", &batch);
     }
 }
 
-// ==================== Helpers ====================
+impl Connection {
+    fn owns_session(&self, session_id: u64) -> bool {
+        self.session.is_some() && self.status.session_id == session_id
+    }
+
+    fn update_status(
+        &mut self,
+        events: &impl MqttEvents,
+        status: &str,
+        reconnect_attempt: u32,
+        client_id: Option<&str>,
+    ) {
+        self.status.status = status.to_owned();
+        self.status.connected = status == "connected";
+        self.status.client_id = client_id.map(str::to_owned);
+        self.status.reconnect_attempt = reconnect_attempt;
+        self.status.revision += 1;
+        events.status(&self.status);
+    }
+
+    fn set_session_status(
+        &mut self,
+        events: &impl MqttEvents,
+        session_id: u64,
+        status: &str,
+        reconnect_attempt: u32,
+        client_id: Option<&str>,
+    ) -> bool {
+        if !self.owns_session(session_id) {
+            return false;
+        }
+
+        self.update_status(events, status, reconnect_attempt, client_id);
+        true
+    }
+
+    fn emit_batch(
+        &self,
+        events: &impl MqttEvents,
+        session_id: u64,
+        pending: &mut Vec<MqttMessagePayload>,
+    ) {
+        if !self.owns_session(session_id) || !self.status.connected {
+            pending.clear();
+        } else if !pending.is_empty() {
+            events.messages(MessageBatch {
+                session_id,
+                revision: self.status.revision,
+                messages: std::mem::take(pending),
+            });
+        }
+    }
+
+    fn retire(
+        &mut self,
+        events: &impl MqttEvents,
+        expected_session: Option<u64>,
+        status: &str,
+    ) -> Option<Session> {
+        if expected_session.is_some_and(|id| !self.owns_session(id)) {
+            return None;
+        }
+
+        let retired = self.session.take();
+        self.update_status(events, status, 0, None);
+        retired
+    }
+}
+
+// Stop only the resources detached under the state lock. The transition lock
+// also prevents a new handshake (possibly with the same ID) until this socket closes.
+async fn close_session(retired: Option<Session>) {
+    if let Some(session) = retired {
+        session.task.abort();
+        let _ = session.task.await;
+    }
+}
 
 fn qos_from_u8(value: u8) -> QoS {
     match value {
@@ -124,55 +226,11 @@ fn qos_from_u8(value: u8) -> QoS {
     }
 }
 
-fn set_status(
-    app: &AppHandle,
-    status: &Arc<Mutex<MqttStatusPayload>>,
-    next_status: &str,
-    reconnect_attempt: u32,
-    client_id: Option<&str>,
-) {
-    let connected = next_status == "connected";
-    let payload = {
-        let mut current = status.lock().unwrap();
-        let payload = MqttStatusPayload {
-            status: next_status.to_string(),
-            connected,
-            reconnect_attempt,
-            client_id: if connected {
-                client_id.map(str::to_owned)
-            } else {
-                None
-            },
-            revision: current.revision.wrapping_add(1),
-        };
-        *current = payload.clone();
-        payload
-    };
-
-    let _ = app.emit("mqtt-status", payload);
-}
-
-fn emit_mqtt_message_batch(app: &AppHandle, pending_messages: &mut Vec<MqttMessagePayload>) {
-    if pending_messages.is_empty() {
-        return;
-    }
-
-    let batch = std::mem::take(pending_messages);
-    let _ = app.emit("mqtt-message-batch", batch);
-}
-
-async fn stop_existing_connection(state: &tauri::State<'_, MqttState>) {
-    state.abort_handle.notify_waiters();
-
-    let client_opt = state.client.lock().unwrap().take();
-    if let Some(client) = client_opt {
-        let _ = client.disconnect().await;
-    }
-
-    let old_task = state.listen_task.lock().unwrap().take();
-    if let Some(task) = old_task {
-        task.abort();
-    }
+fn normalize_topics(topics: Vec<String>) -> impl Iterator<Item = String> {
+    topics.into_iter().filter_map(|topic| {
+        let topic = topic.trim();
+        (!topic.is_empty()).then(|| topic.to_owned())
+    })
 }
 
 fn build_mqtt_options(config: &MqttConfig, client_id: &str) -> MqttOptions {
@@ -201,218 +259,222 @@ fn build_mqtt_options(config: &MqttConfig, client_id: &str) -> MqttOptions {
 
 // ==================== Commands ====================
 
+impl MqttState {
+    async fn connect(
+        &self,
+        events: impl MqttEvents,
+        mut config: MqttConfig,
+    ) -> Result<bool, String> {
+        let client_id = config.client_id.clone().unwrap_or_else(|| {
+            format!(
+                "bnguclient_client_{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+            )
+        });
+        let subscriptions = normalize_topics(config.topics.take().unwrap_or_default()).collect();
+
+        let (session_id, handshake) = {
+            let _transition = self.transitions.lock().await;
+            let retired = {
+                let mut connection = self.connection.lock().unwrap();
+                if connection.session.is_some() {
+                    connection.retire(&events, None, "disconnected")
+                } else {
+                    None
+                }
+            };
+            close_session(retired).await;
+
+            let (client, eventloop) = AsyncClient::new(build_mqtt_options(&config, &client_id), 50);
+            let (acknowledge, handshake) = oneshot::channel();
+            let mut connection = self.connection.lock().unwrap();
+            let session_id = connection.status.session_id + 1;
+            let task = tokio::spawn(run_connection(
+                self.clone(),
+                events.clone(),
+                ConnectionWorker {
+                    session_id,
+                    client_id,
+                    config,
+                    eventloop,
+                    acknowledge: Some(acknowledge),
+                },
+            ));
+            connection.session = Some(Session {
+                client,
+                task,
+                subscriptions,
+            });
+            connection.status.session_id = session_id;
+            connection.update_status(&events, "connecting", 0, None);
+            (session_id, handshake)
+        };
+
+        let error = match tokio::time::timeout(Duration::from_secs(5), handshake).await {
+            Ok(Ok(Ok(()))) if self.connection.lock().unwrap().owns_session(session_id) => {
+                return Ok(true);
+            }
+            Ok(Ok(Ok(()))) => "MQTT connection was cancelled.".to_owned(),
+            Ok(Ok(Err(error))) => error,
+            Ok(Err(_)) => {
+                "MQTT connection ended before the broker confirmed the session.".to_owned()
+            }
+            Err(_) => {
+                "MQTT connection timed out while waiting for broker acknowledgement.".to_owned()
+            }
+        };
+        self.stop(&events, Some(session_id), "error").await;
+        Err(error)
+    }
+
+    async fn stop(&self, events: &impl MqttEvents, session_id: Option<u64>, status: &str) {
+        let _transition = self.transitions.lock().await;
+        let retired = self
+            .connection
+            .lock()
+            .unwrap()
+            .retire(events, session_id, status);
+        close_session(retired).await;
+    }
+}
+
+struct ConnectionWorker {
+    session_id: u64,
+    client_id: String,
+    config: MqttConfig,
+    eventloop: EventLoop,
+    acknowledge: Option<oneshot::Sender<Result<(), String>>>,
+}
+
+async fn run_connection(state: MqttState, events: impl MqttEvents, mut worker: ConnectionWorker) {
+    let id = worker.session_id;
+    let subscribe_qos = qos_from_u8(worker.config.subscribe_qos.unwrap_or(1));
+    let reconnect_initial = worker.config.reconnect_initial_ms.unwrap_or(1000).max(100);
+    let mut reconnect_delay = reconnect_initial;
+    let mut reconnect_attempt = 0;
+    let mut pending = Vec::with_capacity(MQTT_MESSAGE_BATCH_MAX_LEN);
+    let mut ticks = tokio::time::interval(Duration::from_millis(MQTT_MESSAGE_BATCH_INTERVAL_MS));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        let flush = |pending: &mut Vec<MqttMessagePayload>| {
+            if pending.is_empty() {
+                return;
+            }
+            state
+                .connection
+                .lock()
+                .unwrap()
+                .emit_batch(&events, id, pending);
+        };
+        let notification = poll_with_batch(worker.eventloop.poll(), &mut ticks, || {
+            flush(&mut pending);
+        })
+        .await;
+        let failure = match notification {
+            Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                let mut connection = state.connection.lock().unwrap();
+                if !connection.owns_session(id) {
+                    return;
+                }
+                let session = connection.session.as_ref().unwrap();
+                let filters = session
+                    .subscriptions
+                    .iter()
+                    .map(|topic| SubscribeFilter::new(topic.clone(), subscribe_qos));
+                if !session.subscriptions.is_empty() {
+                    if let Err(error) = session.client.try_subscribe_many(filters) {
+                        warn!(%error, "failed to subscribe to MQTT topics");
+                    }
+                }
+                reconnect_attempt = 0;
+                reconnect_delay = reconnect_initial;
+                connection.update_status(&events, "connected", 0, Some(&worker.client_id));
+                if let Some(acknowledge) = worker.acknowledge.take() {
+                    let _ = acknowledge.send(Ok(()));
+                }
+                continue;
+            }
+            Ok(Event::Incoming(Incoming::Publish(packet))) => {
+                state
+                    .stats
+                    .messages_received
+                    .fetch_add(1, Ordering::Relaxed);
+                state
+                    .stats
+                    .bytes_received
+                    .fetch_add(packet.payload.len() as u64, Ordering::Relaxed);
+                pending.push(MqttMessagePayload {
+                    topic: packet.topic,
+                    payload: packet.payload.to_vec(),
+                });
+                if pending.len() >= MQTT_MESSAGE_BATCH_MAX_LEN {
+                    flush(&mut pending);
+                }
+                continue;
+            }
+            Ok(Event::Incoming(Incoming::Disconnect)) => {
+                "Broker disconnected the MQTT client.".to_owned()
+            }
+            Ok(_) => continue,
+            Err(error) => format!("MQTT connection failed: {error}"),
+        };
+
+        pending.clear();
+        if let Some(acknowledge) = worker.acknowledge.take() {
+            let _ = acknowledge.send(Err(failure));
+            return;
+        }
+
+        warn!(%failure, "MQTT connection lost");
+        if !worker.config.auto_reconnect.unwrap_or(true) {
+            state.connection.lock().unwrap().set_session_status(
+                &events,
+                id,
+                "disconnected",
+                0,
+                None,
+            );
+            return;
+        }
+        reconnect_attempt += 1;
+        if !state.connection.lock().unwrap().set_session_status(
+            &events,
+            id,
+            "reconnecting",
+            reconnect_attempt,
+            None,
+        ) {
+            return;
+        }
+        state
+            .stats
+            .reconnect_attempts
+            .fetch_add(1, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(reconnect_delay)).await;
+        reconnect_delay = (reconnect_delay.saturating_mul(2)).min(30_000);
+
+        let mut connection = state.connection.lock().unwrap();
+        if !connection.owns_session(id) {
+            return;
+        }
+        let (client, eventloop) =
+            AsyncClient::new(build_mqtt_options(&worker.config, &worker.client_id), 50);
+        connection.session.as_mut().unwrap().client = client;
+        worker.eventloop = eventloop;
+    }
+}
+
 #[tauri::command]
 pub async fn mqtt_connect(
     app: AppHandle,
     state: tauri::State<'_, MqttState>,
     config: MqttConfig,
 ) -> Result<bool, String> {
-    stop_existing_connection(&state).await;
-
-    let subscribed_topics = config.topics.clone().unwrap_or_default();
-    {
-        let mut topics = state.subscriptions.lock().unwrap();
-        topics.clear();
-        topics.extend(
-            subscribed_topics
-                .into_iter()
-                .map(|topic| topic.trim().to_string())
-                .filter(|topic| !topic.is_empty()),
-        );
-    }
-
-    set_status(&app, &state.status, "connecting", 0, None);
-
-    let client_id = config.client_id.clone().unwrap_or_else(|| {
-        format!(
-            "bnguclient_client_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-        )
-    });
-
-    let subscribe_qos = qos_from_u8(config.subscribe_qos.unwrap_or(1));
-    let auto_reconnect = config.auto_reconnect.unwrap_or(true);
-    let reconnect_initial_ms = config.reconnect_initial_ms.unwrap_or(1000).max(100);
-    const RECONNECT_MAX_MS: u64 = 30_000;
-
-    let mqttoptions = build_mqtt_options(&config, &client_id);
-    let (client, mut eventloop) = AsyncClient::new(mqttoptions, 50);
-    let (initial_connect_tx, initial_connect_rx) = oneshot::channel::<Result<(), String>>();
-
-    {
-        *state.client.lock().unwrap() = Some(client.clone());
-    }
-
-    let abort_notify = state.abort_handle.clone();
-    let app_handle = app.clone();
-    let status_state = state.status.clone();
-    let subscription_state = state.subscriptions.clone();
-    let stats = state.stats.clone();
-    let client_container = state.client.clone();
-    let config_for_task = config.clone();
-    let client_id_for_task = client_id.clone();
-    let mut initial_connect_tx = Some(initial_connect_tx);
-
-    let handle = tokio::spawn(async move {
-        let mut has_connected_once = false;
-        let mut reconnect_attempt: u32 = 0;
-        let mut reconnect_delay_ms = reconnect_initial_ms;
-        let mut active_client = client;
-        let mut pending_messages = Vec::with_capacity(MQTT_MESSAGE_BATCH_MAX_LEN);
-        let mut message_batch_interval = tokio::time::interval(std::time::Duration::from_millis(
-            MQTT_MESSAGE_BATCH_INTERVAL_MS,
-        ));
-        message_batch_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        'outer: loop {
-            loop {
-                tokio::select! {
-                    _ = abort_notify.notified() => {
-                        info!("aborting MQTT event loop");
-                        emit_mqtt_message_batch(&app_handle, &mut pending_messages);
-                        break 'outer;
-                    }
-                    notification = poll_with_batch(
-                        eventloop.poll(),
-                        &mut message_batch_interval,
-                        || emit_mqtt_message_batch(&app_handle, &mut pending_messages),
-                    ) => {
-                        match notification {
-                            Ok(Event::Incoming(Incoming::ConnAck(_))) => {
-                                has_connected_once = true;
-                                reconnect_attempt = 0;
-                                reconnect_delay_ms = reconnect_initial_ms;
-
-                                if let Some(tx) = initial_connect_tx.take() {
-                                    let _ = tx.send(Ok(()));
-                                }
-
-                                set_status(&app_handle, &status_state, "connected", 0, Some(&client_id_for_task));
-
-                                let topics: Vec<String> = subscription_state
-                                    .lock()
-                                    .unwrap()
-                                    .iter()
-                                    .cloned()
-                                    .collect();
-
-                                for topic in topics {
-                                    if let Err(error) = active_client.subscribe(topic.clone(), subscribe_qos).await {
-                                        warn!(%topic, %error, "failed to subscribe");
-                                    }
-                                }
-                            }
-                            Ok(Event::Incoming(Incoming::Publish(packet))) => {
-                                stats.messages_received.fetch_add(1, Ordering::Relaxed);
-                                stats.bytes_received.fetch_add(packet.payload.len() as u64, Ordering::Relaxed);
-                                pending_messages.push(MqttMessagePayload {
-                                    topic: packet.topic,
-                                    payload: packet.payload.to_vec(),
-                                });
-                                if pending_messages.len() >= MQTT_MESSAGE_BATCH_MAX_LEN {
-                                    emit_mqtt_message_batch(&app_handle, &mut pending_messages);
-                                }
-                            }
-                            Ok(Event::Incoming(Incoming::Disconnect)) => {
-                                warn!("broker disconnected the client");
-                                set_status(&app_handle, &status_state, "disconnected", reconnect_attempt, None);
-
-                                if !has_connected_once {
-                                    if let Some(tx) = initial_connect_tx.take() {
-                                        let _ = tx.send(Err("Broker disconnected before the MQTT connection was established.".to_string()));
-                                    }
-                                    break 'outer;
-                                }
-
-                                break; // fall through to reconnect logic
-                            }
-                            Ok(_) => {}
-                            Err(error) => {
-                                warn!(%error, "event loop error");
-
-                                if !has_connected_once {
-                                    set_status(&app_handle, &status_state, "error", reconnect_attempt, None);
-                                    if let Some(tx) = initial_connect_tx.take() {
-                                        let _ = tx.send(Err(format!("MQTT connection failed: {error}")));
-                                    }
-                                    break 'outer;
-                                }
-
-                                set_status(&app_handle, &status_state, "reconnecting", reconnect_attempt, None);
-                                break; // fall through to reconnect logic
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !auto_reconnect {
-                break 'outer;
-            }
-
-            // === Reconnect with exponential backoff ===
-            reconnect_attempt += 1;
-            stats.reconnect_attempts.fetch_add(1, Ordering::Relaxed);
-            set_status(
-                &app_handle,
-                &status_state,
-                "reconnecting",
-                reconnect_attempt,
-                None,
-            );
-
-            let wait = std::time::Duration::from_millis(reconnect_delay_ms);
-            tokio::select! {
-                _ = abort_notify.notified() => { break 'outer; }
-                _ = tokio::time::sleep(wait) => {}
-            }
-            reconnect_delay_ms = (reconnect_delay_ms.saturating_mul(2)).min(RECONNECT_MAX_MS);
-
-            // Rebuild the event loop & client
-            let new_opts = build_mqtt_options(&config_for_task, &client_id_for_task);
-            let (new_client, new_eventloop) = AsyncClient::new(new_opts, 50);
-            eventloop = new_eventloop;
-            active_client = new_client.clone();
-            *client_container.lock().unwrap() = Some(new_client);
-        }
-
-        emit_mqtt_message_batch(&app_handle, &mut pending_messages);
-
-        // Clean exit: clear client reference
-        *client_container.lock().unwrap() = None;
-    });
-
-    {
-        *state.listen_task.lock().unwrap() = Some(handle);
-    }
-
-    let initial_connect_result =
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), initial_connect_rx).await;
-
-    match initial_connect_result {
-        Ok(Ok(Ok(()))) => Ok(true),
-        Ok(Ok(Err(error_message))) => {
-            stop_existing_connection(&state).await;
-            set_status(&app, &state.status, "error", 0, None);
-            Err(error_message)
-        }
-        Ok(Err(_)) => {
-            stop_existing_connection(&state).await;
-            set_status(&app, &state.status, "error", 0, None);
-            Err(
-                "MQTT connection attempt ended before the broker confirmed the session."
-                    .to_string(),
-            )
-        }
-        Err(_) => {
-            stop_existing_connection(&state).await;
-            set_status(&app, &state.status, "error", 0, None);
-            Err("MQTT connection timed out while waiting for broker acknowledgement.".to_string())
-        }
-    }
+    state.connect(app, config).await
 }
 
 #[tauri::command]
@@ -420,8 +482,7 @@ pub async fn mqtt_disconnect(
     app: AppHandle,
     state: tauri::State<'_, MqttState>,
 ) -> Result<bool, String> {
-    stop_existing_connection(&state).await;
-    set_status(&app, &state.status, "disconnected", 0, None);
+    state.stop(&app, None, "disconnected").await;
     Ok(true)
 }
 
@@ -432,19 +493,20 @@ pub struct MqttPublishArgs {
     pub payload: Vec<u8>,
     pub qos: Option<u8>,
     pub retain: Option<bool>,
+    pub session_id: u64,
+    pub connection_revision: u64,
 }
 
-async fn publish_internal(
-    state: &tauri::State<'_, MqttState>,
-    data: MqttPublishArgs,
-) -> Result<bool, String> {
+async fn publish_internal(state: &MqttState, data: MqttPublishArgs) -> Result<bool, String> {
     let client = {
-        let lock = state.client.lock().unwrap();
-        if let Some(client) = &*lock {
-            client.clone()
-        } else {
-            return Err("MQTT client not connected".into());
+        let connection = state.connection.lock().unwrap();
+        if !connection.owns_session(data.session_id)
+            || !connection.status.connected
+            || connection.status.revision != data.connection_revision
+        {
+            return Err("MQTT publish belongs to an inactive connection".into());
         }
+        connection.session.as_ref().unwrap().client.clone()
     };
 
     let qos = qos_from_u8(data.qos.unwrap_or(1));
@@ -488,35 +550,25 @@ pub async fn mqtt_subscribe(
     state: tauri::State<'_, MqttState>,
     topics: Vec<String>,
 ) -> Result<bool, String> {
-    let normalized_topics: Vec<String> = topics
-        .into_iter()
-        .map(|topic| topic.trim().to_string())
-        .filter(|topic| !topic.is_empty())
-        .collect();
-
-    let topics_to_subscribe = {
-        let mut stored_topics = state.subscriptions.lock().unwrap();
-        let mut delta = Vec::new();
-
-        for topic in normalized_topics {
-            if stored_topics.insert(topic.clone()) {
-                delta.push(topic);
-            }
-        }
-
-        delta
+    let (client, filters) = {
+        let mut connection = state.connection.lock().unwrap();
+        let connected = connection.status.connected;
+        let session = connection
+            .session
+            .as_mut()
+            .ok_or("MQTT session not active")?;
+        let filters: Vec<_> = normalize_topics(topics)
+            .filter(|topic| session.subscriptions.insert(topic.clone()))
+            .map(|topic| SubscribeFilter::new(topic, QoS::AtLeastOnce))
+            .collect();
+        (connected.then(|| session.client.clone()), filters)
     };
-
-    let client = state.client.lock().unwrap().clone();
-    if let Some(client) = client {
-        for topic in topics_to_subscribe {
-            client
-                .subscribe(topic.clone(), QoS::AtLeastOnce)
-                .await
-                .map_err(|error| format!("Subscribe failed for {topic}: {error}"))?;
-        }
+    if let Some(client) = client.filter(|_| !filters.is_empty()) {
+        client
+            .subscribe_many(filters)
+            .await
+            .map_err(|error| format!("Subscribe failed: {error}"))?;
     }
-
     Ok(true)
 }
 
@@ -525,29 +577,26 @@ pub async fn mqtt_unsubscribe(
     state: tauri::State<'_, MqttState>,
     topics: Vec<String>,
 ) -> Result<bool, String> {
-    let normalized_topics: Vec<String> = topics
-        .into_iter()
-        .map(|topic| topic.trim().to_string())
-        .filter(|topic| !topic.is_empty())
-        .collect();
-
-    {
-        let mut stored_topics = state.subscriptions.lock().unwrap();
-        for topic in &normalized_topics {
-            stored_topics.remove(topic);
-        }
-    }
-
-    let client = state.client.lock().unwrap().clone();
+    let (client, topics) = {
+        let mut connection = state.connection.lock().unwrap();
+        let connected = connection.status.connected;
+        let session = connection
+            .session
+            .as_mut()
+            .ok_or("MQTT session not active")?;
+        let topics: Vec<_> = normalize_topics(topics)
+            .filter(|topic| session.subscriptions.remove(topic))
+            .collect();
+        (connected.then(|| session.client.clone()), topics)
+    };
     if let Some(client) = client {
-        for topic in normalized_topics {
+        for topic in topics {
             client
                 .unsubscribe(topic.clone())
                 .await
                 .map_err(|error| format!("Unsubscribe failed for {topic}: {error}"))?;
         }
     }
-
     Ok(true)
 }
 
@@ -555,7 +604,7 @@ pub async fn mqtt_unsubscribe(
 pub async fn mqtt_get_status(
     state: tauri::State<'_, MqttState>,
 ) -> Result<serde_json::Value, String> {
-    Ok(serde_json::json!(state.status.lock().unwrap().clone()))
+    Ok(serde_json::json!(state.connection.lock().unwrap().status))
 }
 
 #[tauri::command]
