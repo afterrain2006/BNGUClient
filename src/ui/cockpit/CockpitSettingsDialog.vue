@@ -105,24 +105,32 @@ const robotOptions = computed<Array<{ value: string; label: string }>>(() =>
   }))
 )
 
-// 网络地址与 MQTT / UDP 端点联动（非法输入保留原文并给出提示，不回退本机）
 const ipAddress = ref(DEFAULT_MQTT_HOST)
-
+const mqttHostValidation = computed(() => validateMqttHost(ipAddress.value))
 const ipAddressError = computed(() => {
-  const result = validateMqttHost(ipAddress.value)
+  const result = mqttHostValidation.value
   return result.ok ? '' : result.error
 })
 
-const mqttEndpointValidation = computed(() =>
-  resolveMqttEndpoint({
+const mqttEndpointValidation = computed(() => {
+  const host = mqttHostValidation.value
+  if (!host.ok) return host
+  return resolveMqttEndpoint({
     brokerUrl: mqttConfig.value.brokerUrl,
     port: mqttConfig.value.port
   })
-)
+})
+const mqttEndpointValid = computed(() => mqttEndpointValidation.value.ok)
 
 const mqttEndpointError = computed(() =>
   mqttEndpointValidation.value.ok ? mqttLastError.value : mqttEndpointValidation.value.error
 )
+
+function requestMqttConnection(): void {
+  if (mqttEndpointValid.value && !mqttTeardownInProgress.value) {
+    emit('connect-mqtt')
+  }
+}
 
 function markMqttEndpointChanged(reason: string): void {
   console.log(`[MQTT] Endpoint changed (${reason}); manual reconnect required`)
@@ -162,19 +170,13 @@ watch(
   () => mqttConfig.value.port,
   (port, previousPort) => {
     const portResult = validateMqttPort(port)
-    if (portResult.ok) {
-      const parsedUrl = parseMqttBrokerUrl(mqttConfig.value.brokerUrl, portResult.port)
-      const hostResult = parsedUrl.ok
-        ? { ok: true as const, host: parsedUrl.host }
-        : validateMqttHost(ipAddress.value)
-
-      if (hostResult.ok) {
-        const nextBrokerUrl = formatMqttBrokerUrl(hostResult.host, portResult.port)
-        if (mqttConfig.value.brokerUrl !== nextBrokerUrl) {
-          mqttConfig.value = {
-            ...mqttConfig.value,
-            brokerUrl: nextBrokerUrl
-          }
+    const hostResult = mqttHostValidation.value
+    if (portResult.ok && hostResult.ok && parseMqttBrokerUrl(mqttConfig.value.brokerUrl, port).ok) {
+      const nextBrokerUrl = formatMqttBrokerUrl(hostResult.host, portResult.port)
+      if (mqttConfig.value.brokerUrl !== nextBrokerUrl) {
+        mqttConfig.value = {
+          ...mqttConfig.value,
+          brokerUrl: nextBrokerUrl
         }
       }
     }
@@ -223,7 +225,8 @@ const currentConfigFilename = computed(
 )
 
 defineExpose({
-  currentConfigFilename
+  currentConfigFilename,
+  mqttEndpointValid
 })
 </script>
 
@@ -593,8 +596,8 @@ defineExpose({
                   <button
                     v-if="mqttStatus === 'disconnected' || mqttStatus === 'error'"
                     class="inline-action-btn"
-                    :disabled="mqttTeardownInProgress"
-                    @click="emit('connect-mqtt')"
+                    :disabled="mqttTeardownInProgress || !mqttEndpointValid"
+                    @click="requestMqttConnection"
                   >
                     {{ mqttTeardownInProgress ? '断开旧连接中...' : '连接' }}
                   </button>

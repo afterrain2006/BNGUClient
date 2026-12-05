@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
+import { compileScript, parse } from 'vue/compiler-sfc'
 
 const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8')
 
@@ -23,6 +24,10 @@ const bundle = await build({
       export { mqttAdapter } from '../src/communication/mqtt/mqttAdapter'
       export { createMqttSessionController } from '../src/app/mqttSessionLifecycle'
       export { createCompetitionRuleManager } from '../src/app/competitionRules'
+      export { createPinia, setActivePinia } from 'pinia'
+      export { effectScope, nextTick } from 'vue'
+      export { useDashboardStore } from '../src/state'
+      export { default as CockpitSettingsDialog } from '../src/ui/cockpit/CockpitSettingsDialog.vue'
     `,
     resolveDir: fileURLToPath(new URL('.', import.meta.url)),
     loader: 'ts'
@@ -33,6 +38,22 @@ const bundle = await build({
   write: false,
   tsconfig: fileURLToPath(new URL('../tsconfig.json', import.meta.url)),
   plugins: [
+    {
+      name: 'mqtt-settings-script',
+      setup(buildObj) {
+        buildObj.onLoad({ filter: /\.vue$/ }, ({ path }) => {
+          if (!path.endsWith('CockpitSettingsDialog.vue')) {
+            return { contents: 'export default {}', loader: 'js' }
+          }
+          const { descriptor } = parse(readFileSync(path, 'utf8'), { filename: path })
+          return {
+            contents: compileScript(descriptor, { id: 'mqtt-endpoint-test' }).content,
+            loader: 'ts',
+            resolveDir: fileURLToPath(new URL('../src/ui/cockpit/', import.meta.url))
+          }
+        })
+      }
+    },
     {
       name: 'mock-tauri-core',
       setup(buildObj) {
@@ -71,7 +92,13 @@ const {
   resolveMqttEndpoint,
   mqttAdapter,
   createMqttSessionController,
-  createCompetitionRuleManager
+  createCompetitionRuleManager,
+  createPinia,
+  setActivePinia,
+  effectScope,
+  nextTick,
+  useDashboardStore,
+  CockpitSettingsDialog
 } = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString('base64')}`
 )
@@ -191,6 +218,49 @@ test('resolveMqttEndpoint rejects unsupported schemes, malformed hosts, and inva
   assert.equal(tlsResult.ok, false)
   assert.match(tlsResult.error, /mqtts:\/\//)
   assert.match(tlsResult.error, /mqtt:\/\//)
+})
+
+test('settings keep invalid host and URL edits from emitting a connect request', async () => {
+  setActivePinia(createPinia())
+  const store = useDashboardStore()
+  const scope = effectScope()
+  const events = []
+  const form = scope.run(() => CockpitSettingsDialog.setup({}, {
+    emit: event => events.push(event),
+    expose() {}
+  }))
+
+  try {
+    form.ipAddress.value = 'invalid host'
+    await nextTick()
+    assert.equal(form.ipAddress.value, 'invalid host')
+    assert.ok(form.ipAddressError.value)
+    store.mqttConfig.port = 1884
+    await nextTick()
+    assert.equal(form.ipAddress.value, 'invalid host')
+    assert.equal(form.mqttEndpointValidation.value.ok, false)
+    form.requestMqttConnection()
+    assert.deepEqual(events, [])
+
+    form.ipAddress.value = '192.168.1.50'
+    await nextTick()
+    store.mqttConfig.brokerUrl = 'invalid-broker-url'
+    await nextTick()
+    store.mqttConfig.port = 1883
+    await nextTick()
+    assert.equal(store.mqttConfig.brokerUrl, 'invalid-broker-url')
+    assert.equal(form.mqttEndpointValidation.value.ok, false)
+    form.requestMqttConnection()
+    assert.deepEqual(events, [])
+
+    store.mqttConfig.brokerUrl = 'mqtt://192.168.1.51'
+    await nextTick()
+    assert.equal(form.mqttEndpointValidation.value.brokerUrl, 'mqtt://192.168.1.51:1883')
+    form.requestMqttConnection()
+    assert.deepEqual(events, ['connect-mqtt'])
+  } finally {
+    scope.stop()
+  }
 })
 
 test('session controller rejects invalid MQTT endpoints with displayable error and zero transport calls', async () => {

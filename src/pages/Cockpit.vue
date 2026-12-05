@@ -223,6 +223,7 @@ async function connectMqtt(options: { auto?: boolean; reason?: string } = {}): P
     console.error('[MQTT] API 不可用')
     return
   }
+  if (!useLocalBroker.value && settingsDialogRef.value?.mqttEndpointValid === false) return
 
   const endpointPort = useLocalBroker.value ? localBrokerPort.value : mqttConfig.value.port
   const brokerUrl = useLocalBroker.value
