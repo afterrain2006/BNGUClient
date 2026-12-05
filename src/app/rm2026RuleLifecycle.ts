@@ -1,6 +1,7 @@
 import { reactive } from 'vue'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { getMqttConnectionStamp, mqttAdapter, type MqttConnectionStamp, type MqttStatus } from '@/communication/mqtt/mqttAdapter'
+import { resolveMqttEndpoint } from '@/communication/mqtt/mqttEndpoint'
 import { startMqttRule } from '@/communication/mqtt/mqttRuleRunner'
 import type { MqttRule } from '@core/rules/types'
 import type { Team } from '@core/models/match/MatchState'
@@ -165,7 +166,7 @@ export function createRm2026RuleLifecycle(
 
 export interface MqttConnectEndpointInput {
   host?: string
-  port?: number
+  port?: number | string
   brokerUrl?: string
   username?: string
   password?: string
@@ -226,21 +227,6 @@ function getDefaultTransport(): MqttTransportLike {
   }
 }
 
-function parseEndpointHostPort(endpoint: MqttConnectEndpointInput): { host: string; port: number } {
-  if (endpoint.host) {
-    return {
-      host: endpoint.host.trim() || '127.0.0.1',
-      port: endpoint.port || 3333
-    }
-  }
-  const brokerUrl = (endpoint.brokerUrl || 'mqtt://127.0.0.1:3333').trim()
-  const match = brokerUrl.match(/^mqtts?:\/\/([^:/]+)(?::(\d+))?/i)
-  return {
-    host: match?.[1] || '127.0.0.1',
-    port: match?.[2] ? parseInt(match[2], 10) : endpoint.port || 3333
-  }
-}
-
 export function createMqttSessionController(options: MqttSessionControllerOptions = {}) {
   const ruleManager = options.ruleManager ?? competitionRuleManager
   const transport = options.transport ?? getDefaultTransport()
@@ -270,6 +256,7 @@ export function createMqttSessionController(options: MqttSessionControllerOption
     teardownInProgress: boolean
     needsManualReconnect: boolean
     switchNotice: string
+    lastError: string
     controlArmed: boolean
   }>({
     status: 'disconnected',
@@ -280,6 +267,7 @@ export function createMqttSessionController(options: MqttSessionControllerOption
     teardownInProgress: false,
     needsManualReconnect: false,
     switchNotice: '',
+    lastError: '',
     controlArmed: false
   })
 
@@ -588,11 +576,13 @@ export function createMqttSessionController(options: MqttSessionControllerOption
       | 'paused-by-teardown'
       | 'manual-reconnect-required'
       | 'already-connecting'
+      | 'invalid-endpoint'
       | 'invalid-operator-position'
       | 'cancelled-by-switch'
       | 'connect-failed'
       | 'connect-error'
       | 'status-not-connected'
+    error?: string
   }> {
     if (disposed) {
       return { success: false, reason: 'connect-failed' }
@@ -616,6 +606,19 @@ export function createMqttSessionController(options: MqttSessionControllerOption
       return { success: false, reason: 'already-connecting' }
     }
 
+    const endpointResult = resolveMqttEndpoint(endpoint)
+    if (!endpointResult.ok) {
+      state.lastError = endpointResult.error
+      if (!connectOptions.auto && !state.connected) {
+        applyConnectionState('error', false, null, 0)
+      }
+      return {
+        success: false,
+        reason: 'invalid-endpoint',
+        error: endpointResult.error
+      }
+    }
+
     const rule = ruleManager.activeRule.value
     const position = ruleManager.activeOperatorPosition.value
     if (
@@ -623,12 +626,15 @@ export function createMqttSessionController(options: MqttSessionControllerOption
       position.ruleId !== rule.id ||
       rule.parseClientId(position.clientId) !== position.robotId
     ) {
+      const errorMessage = `请先在「机器人」标签页选择 ${rule.label} 支持的操控位置（先选红/蓝方，再选岗位）`
       if (!connectOptions.auto) {
         applyConnectionState('error', false, null, 0)
-        state.switchNotice = `请先在「机器人」标签页选择 ${rule.label} 支持的操控位置（先选红/蓝方，再选岗位）`
+        state.switchNotice = errorMessage
       }
-      return { success: false, reason: 'invalid-operator-position' }
+      return { success: false, reason: 'invalid-operator-position', error: errorMessage }
     }
+
+    state.lastError = ''
 
     // 每次连接前确保未启用操控，重连后必须手动启用
     releaseControl()
@@ -654,7 +660,7 @@ export function createMqttSessionController(options: MqttSessionControllerOption
     inFlightConnects += 1
     applyConnectionState('connecting', false, null, 0)
 
-    const { host, port } = parseEndpointHostPort(endpoint)
+    const { host, port } = endpointResult
     const topics = [...rule.defaultMqttConfig.topics]
 
     const isThisAttemptStillValid = (): boolean =>
@@ -722,15 +728,17 @@ export function createMqttSessionController(options: MqttSessionControllerOption
       authorizedSession = null
       backendHasActiveOrPendingSession = false
       lifecycle.stopSession()
+      state.lastError = error instanceof Error ? error.message : String(error)
       applyConnectionState('error', false, null, 0)
       console.error('[MQTT] 连接错误:', error)
-      return { success: false, reason: 'connect-error' }
+      return { success: false, reason: 'connect-error', error: state.lastError }
     } finally {
       inFlightConnects = Math.max(0, inFlightConnects - 1)
     }
   }
 
   async function disconnect(reason = 'manual-disconnect'): Promise<void> {
+    state.lastError = ''
     await beginTeardown(reason, true)
   }
 

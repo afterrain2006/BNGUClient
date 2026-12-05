@@ -34,6 +34,7 @@ import { useRobotSelectionStore } from '@/state/ui/robotSelectionStore'
 import { useConnectionStore } from '@/state/telemetry/connectionStore'
 import { competitionRuleManager } from '@/app/competitionRules'
 import { mqttSessionController } from '@/app/rm2026RuleLifecycle'
+import { formatMqttBrokerUrl } from '@/communication/mqtt/mqttEndpoint'
 
 const props = withDefaults(
   defineProps<{
@@ -232,8 +233,9 @@ async function connectMqtt(options: { auto?: boolean; reason?: string } = {}): P
     return
   }
 
+  const endpointPort = useLocalBroker.value ? localBrokerPort.value : mqttConfig.value.port
   const brokerUrl = useLocalBroker.value
-    ? `mqtt://127.0.0.1:${localBrokerPort.value}`
+    ? formatMqttBrokerUrl('127.0.0.1', localBrokerPort.value)
     : mqttConfig.value.brokerUrl
 
   const clientId = getMqttClientIdForConnection() ?? ''
@@ -247,7 +249,7 @@ async function connectMqtt(options: { auto?: boolean; reason?: string } = {}): P
   await mqttSessionController.connect(
     {
       brokerUrl,
-      port: mqttConfig.value.port || 3333,
+      port: endpointPort,
       username: mqttConfig.value.username || undefined,
       password: mqttConfig.value.password || undefined
     },

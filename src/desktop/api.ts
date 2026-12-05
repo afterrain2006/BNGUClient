@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import { Buffer } from 'buffer';
 import { competitionRuleManager } from '@/app/competitionRules';
 import { mqttSessionController } from '@/app/rm2026RuleLifecycle';
+import { resolveMqttEndpoint } from '@/communication/mqtt/mqttEndpoint';
 import { version as clientVersion } from '../../package.json';
 
 type CommandResult = {
@@ -435,7 +436,23 @@ const api: any = {
   sendSignalingCandidate: () => {},
   
   mqtt: {
-    connect: async (config: any) => await invoke('mqtt_connect', { config }),
+    connect: async (config: any) => {
+      const endpoint = resolveMqttEndpoint({
+        host: config?.host,
+        port: config?.port,
+        brokerUrl: config?.brokerUrl
+      });
+      if (!endpoint.ok) {
+        throw new Error(endpoint.error);
+      }
+      return await invoke('mqtt_connect', {
+        config: {
+          ...config,
+          host: endpoint.host,
+          port: endpoint.port
+        }
+      });
+    },
     disconnect: async () => await invoke('mqtt_disconnect'),
     publish: async (data: any) => {
       try {

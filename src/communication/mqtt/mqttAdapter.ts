@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type { RawMqttMessage } from '@core/contracts/RawMqttMessage'
+import { resolveMqttEndpoint } from '@/communication/mqtt/mqttEndpoint'
 
 export interface MqttStatus {
   status: string
@@ -76,7 +77,21 @@ function normalizeMessage(
 
 export const mqttAdapter = {
   async connect(config: Record<string, unknown>): Promise<boolean> {
-    return await invoke<boolean>('mqtt_connect', { config })
+    const endpoint = resolveMqttEndpoint({
+      host: config.host as string | undefined,
+      port: config.port as number | string | undefined,
+      brokerUrl: config.brokerUrl as string | undefined
+    })
+    if (!endpoint.ok) {
+      throw new Error(endpoint.error)
+    }
+    return await invoke<boolean>('mqtt_connect', {
+      config: {
+        ...config,
+        host: endpoint.host,
+        port: endpoint.port
+      }
+    })
   },
 
   async disconnect(): Promise<boolean> {

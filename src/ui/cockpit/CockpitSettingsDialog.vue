@@ -11,6 +11,14 @@ import { useDashboardStore } from '@/state'
 import { useConnectionStore } from '@/state/telemetry/connectionStore'
 import { competitionRuleManager } from '@/app/competitionRules'
 import { mqttSessionController } from '@/app/rm2026RuleLifecycle'
+import {
+  DEFAULT_MQTT_HOST,
+  formatMqttBrokerUrl,
+  parseMqttBrokerUrl,
+  resolveMqttEndpoint,
+  validateMqttHost,
+  validateMqttPort
+} from '@/communication/mqtt/mqttEndpoint'
 import type { UdpCodecOption } from '@/ui/cockpit/useCockpitVideo'
 import {
   GLOBAL_HOTKEY_GROUPS,
@@ -83,6 +91,7 @@ const mqttConfig = computed({
 const activeRule = computed(() => competitionRuleManager.activeRule.value)
 const activeOperatorPosition = computed(() => competitionRuleManager.activeOperatorPosition.value)
 const mqttRuleSwitchNotice = computed(() => mqttSessionController.state.switchNotice)
+const mqttLastError = computed(() => mqttSessionController.state.lastError)
 const mqttTeardownInProgress = computed(() => mqttSessionController.state.teardownInProgress)
 const mqttNeedsManualReconnect = computed(() => mqttSessionController.state.needsManualReconnect)
 
@@ -93,41 +102,54 @@ const robotOptions = computed<Array<{ value: string; label: string }>>(() =>
   }))
 )
 
-// 网络地址与 MQTT / UDP 端点联动
-const ipAddress = ref('127.0.0.1')
+// 网络地址与 MQTT / UDP 端点联动（非法输入保留原文并给出提示，不回退本机）
+const ipAddress = ref(DEFAULT_MQTT_HOST)
+
+const ipAddressError = computed(() => {
+  const result = validateMqttHost(ipAddress.value)
+  return result.ok ? '' : result.error
+})
+
+const mqttEndpointValidation = computed(() =>
+  resolveMqttEndpoint({
+    brokerUrl: mqttConfig.value.brokerUrl,
+    port: mqttConfig.value.port
+  })
+)
+
+const mqttEndpointError = computed(() =>
+  mqttEndpointValidation.value.ok ? mqttLastError.value : mqttEndpointValidation.value.error
+)
 
 function markMqttEndpointChanged(reason: string): void {
   console.log(`[MQTT] Endpoint changed (${reason}); manual reconnect required`)
   mqttSessionController.markEndpointChanged(reason)
 }
 
-function parseBrokerUrlParts(brokerUrl: string): { scheme: string; host: string; port: number } {
-  const match = brokerUrl.trim().match(/^([a-z]+):\/\/([^:/]+)(?::(\d+))?/i)
-  return {
-    scheme: match?.[1] || 'mqtt',
-    host: match?.[2] || '127.0.0.1',
-    port: match?.[3] ? parseInt(match[3], 10) : mqttConfig.value.port || 3333
-  }
-}
-
-function buildBrokerUrl(host: string, port: number, scheme: string): string {
-  return `${scheme}://${host}:${port}`
-}
-
 watch(
   () => mqttConfig.value.brokerUrl,
-  (brokerUrl) => {
-    const { host, port } = parseBrokerUrlParts(brokerUrl)
-
-    if (host && host !== ipAddress.value) {
-      ipAddress.value = host
+  (brokerUrl, previousBrokerUrl) => {
+    const parsed = parseMqttBrokerUrl(brokerUrl, mqttConfig.value.port)
+    if (!parsed.ok) {
+      if (previousBrokerUrl !== undefined && previousBrokerUrl !== brokerUrl) {
+        markMqttEndpointChanged('brokerUrl')
+      }
+      return
     }
 
-    if (mqttConfig.value.port !== port) {
+    if (parsed.host !== ipAddress.value) {
+      ipAddress.value = parsed.host
+    }
+
+    if (mqttConfig.value.port !== parsed.port) {
       mqttConfig.value = {
         ...mqttConfig.value,
-        port
+        port: parsed.port
       }
+    }
+
+    if (previousBrokerUrl !== undefined && previousBrokerUrl !== brokerUrl) {
+      markMqttEndpointChanged('brokerUrl')
     }
   },
   { immediate: true }
@@ -136,15 +158,21 @@ watch(
 watch(
   () => mqttConfig.value.port,
   (port, previousPort) => {
-    if (!port) return
+    const portResult = validateMqttPort(port)
+    if (portResult.ok) {
+      const parsedUrl = parseMqttBrokerUrl(mqttConfig.value.brokerUrl, portResult.port)
+      const hostResult = parsedUrl.ok
+        ? { ok: true as const, host: parsedUrl.host }
+        : validateMqttHost(ipAddress.value)
 
-    const { scheme, host } = parseBrokerUrlParts(mqttConfig.value.brokerUrl)
-    const nextBrokerUrl = buildBrokerUrl(host || ipAddress.value || '127.0.0.1', port, scheme)
-
-    if (mqttConfig.value.brokerUrl !== nextBrokerUrl) {
-      mqttConfig.value = {
-        ...mqttConfig.value,
-        brokerUrl: nextBrokerUrl
+      if (hostResult.ok) {
+        const nextBrokerUrl = formatMqttBrokerUrl(hostResult.host, portResult.port)
+        if (mqttConfig.value.brokerUrl !== nextBrokerUrl) {
+          mqttConfig.value = {
+            ...mqttConfig.value,
+            brokerUrl: nextBrokerUrl
+          }
+        }
       }
     }
 
@@ -157,27 +185,28 @@ watch(
 watch(
   ipAddress,
   (host, previousHost) => {
-    const trimmedHost = host.trim()
-    if (!trimmedHost) return
+    const hostResult = validateMqttHost(host)
+    if (hostResult.ok) {
+      const portResult = validateMqttPort(mqttConfig.value.port)
+      if (portResult.ok) {
+        const nextBrokerUrl = formatMqttBrokerUrl(hostResult.host, portResult.port)
+        if (mqttConfig.value.brokerUrl !== nextBrokerUrl) {
+          mqttConfig.value = {
+            ...mqttConfig.value,
+            brokerUrl: nextBrokerUrl
+          }
+        }
+      }
 
-    const { scheme, port } = parseBrokerUrlParts(mqttConfig.value.brokerUrl)
-    const nextBrokerUrl = buildBrokerUrl(trimmedHost, port || mqttConfig.value.port || 3333, scheme)
-
-    if (mqttConfig.value.brokerUrl !== nextBrokerUrl) {
-      mqttConfig.value = {
-        ...mqttConfig.value,
-        brokerUrl: nextBrokerUrl
+      if ((udpConfig.value.sourceHost || '') !== hostResult.host) {
+        udpConfig.value = {
+          ...udpConfig.value,
+          sourceHost: hostResult.host
+        }
       }
     }
 
-    if ((udpConfig.value.sourceHost || '') !== trimmedHost) {
-      udpConfig.value = {
-        ...udpConfig.value,
-        sourceHost: trimmedHost
-      }
-    }
-
-    if (previousHost !== undefined && previousHost.trim() !== trimmedHost) {
+    if (previousHost !== undefined && previousHost.trim() !== host.trim()) {
       markMqttEndpointChanged('ip')
     }
   },
@@ -353,6 +382,9 @@ defineExpose({
               <div class="form-item">
                 <label for="ip">IP 地址</label>
                 <input id="ip" v-model="ipAddress" type="text" placeholder="127.0.0.1" />
+                <span v-if="ipAddressError" class="input-hint error">
+                  {{ ipAddressError }}
+                </span>
               </div>
               <div class="hint-text">
                 <svg
@@ -573,7 +605,10 @@ defineExpose({
                   </button>
                 </div>
                 <span class="input-hint">
-                  本机默认填 mqtt://127.0.0.1:3333；连接其他电脑时替换其中的 IP。
+                  本机默认填 mqtt://127.0.0.1:3333；仅支持 mqtt://（明文 TCP），连接其他电脑时替换其中的 IP。
+                </span>
+                <span v-if="mqttEndpointError" class="input-hint error">
+                  {{ mqttEndpointError }}
                 </span>
                 <span v-if="mqttRuleSwitchNotice" class="input-hint warning">
                   {{ mqttRuleSwitchNotice }}
@@ -589,7 +624,7 @@ defineExpose({
                   id="mqtt-port"
                   v-model.number="mqttConfig.port"
                   type="number"
-                  min="1024"
+                  min="1"
                   max="65535"
                   placeholder="3333"
                 />
@@ -1472,6 +1507,11 @@ defineExpose({
 
 .input-hint.warning {
   color: #fbbf24;
+}
+
+.input-hint.error {
+  color: #f87171;
+  font-style: normal;
 }
 
 .codec-hint {
