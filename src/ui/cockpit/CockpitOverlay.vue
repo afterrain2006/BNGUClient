@@ -6,6 +6,7 @@ import { useConnectionStore } from '@/state/telemetry/connectionStore'
 import { useMatchStore } from '@/state/telemetry/matchStore'
 import { useDashboardStore } from '@/state'
 import { competitionRuleManager } from '@/app/competitionRules'
+import { setupConfigStore } from '@/app/setupConfigStore'
 import { getDataFreshness, useFreshnessClock } from '@/telemetry/useFreshnessClock'
 import type { ZoneControlState } from '@core/models/match/MatchState'
 import RobotHealthBar from '@/ui/cockpit/robot-status/RobotHealthBar.vue'
@@ -34,6 +35,8 @@ function formatZone(zone: ZoneControlState | undefined): string {
   return zone ? zoneLabels[zone] ?? '—' : '—'
 }
 const has2027ZoneOrCpTelemetry = computed(() => {
+  const showOption = setupConfigStore.activeRuleDraft.value.ruleOptions.showZoneControlSummary
+  if (showOption === false) return false
   const red = match.state.teams.red
   const blue = match.state.teams.blue
   return (

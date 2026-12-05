@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, provide, ref } from 'vue'
+import type { WizardStepKey } from '@core/rules/configSchema'
 import Dashboard from '@/pages/Cockpit.vue'
 import Telemetry from '@/pages/Telemetry.vue'
 import Settings from '@/pages/Settings.vue'
@@ -8,13 +9,25 @@ import TitleBar from '@/ui/shell/TitleBar.vue'
 import WorkspaceIcon from '@/ui/shell/WorkspaceIcon.vue'
 import { useDashboardStore } from '@/state'
 import { useConnectionStore } from '@/state/telemetry/connectionStore'
+import { setupConfigStore } from '@/app/setupConfigStore'
+import {
+  DEFAULT_GLOBAL_HOTKEYS,
+  formatHotkey,
+  type GlobalHotkeyAction
+} from '@/ui/cockpit/useCockpitInput'
+import {
+  CUSTOM_SETTINGS_BRIDGE_KEY,
+  type CustomSettingsBridge
+} from '@/ui/setup/customSettingsBridge'
+import type { DashboardLayoutConfig } from '@/ui/settings/DashboardConfigManager.vue'
+import type { ValidatedUdpSnapshot } from '@/communication/udp/udpEndpoint'
 
 type Page = 'home' | 'telemetry' | 'data' | 'settings'
 const pages = [
+  { id: 'settings', label: '自定义设置', icon: 'settings' },
   { id: 'home', label: '操作中心', icon: 'home' },
   { id: 'telemetry', label: '机器人状态', icon: 'telemetry' },
-  { id: 'data', label: '自定义数据', icon: 'data' },
-  { id: 'settings', label: '系统设置', icon: 'settings' }
+  { id: 'data', label: '自定义数据', icon: 'data' }
 ] as const
 const components = { telemetry: Telemetry, data: CustomDataConfig, settings: Settings }
 const store = useDashboardStore()
@@ -23,20 +36,29 @@ const dashboard = ref<InstanceType<typeof Dashboard> | null>(null)
 const menu = ref<HTMLDialogElement | null>(null)
 const menuTrigger = ref<HTMLButtonElement | null>(null)
 const menuOpen = ref(false)
-const page = ref<Page>('home')
+const page = ref<Page>('settings')
 const activeTool = ref<{ dismissOverlay?: () => boolean } | null>(null)
 const focusMode = ref(false)
 const workbenchMode = ref(false)
-const customHudMode = ref(localStorage.getItem('bnguclient.hudPresentation') === 'custom')
+const customHudMode = ref(
+  setupConfigStore.draft.common.display.hudPresentation === 'custom' ||
+    localStorage.getItem('bnguclient.hudPresentation') === 'custom'
+)
 const fullscreen = ref(true)
 const currentPage = computed(() => pages.find(item => item.id === page.value)!)
+const toggleSettingsKeyCode = computed(
+  () => dashboard.value?.globalHotkeys?.toggleSettings ?? DEFAULT_GLOBAL_HOTKEYS.toggleSettings
+)
+const toggleSettingsKeyLabel = computed(() => formatHotkey(toggleSettingsKeyCode.value))
 let stopWindowState: (() => void) | undefined
 
 provide('statusBarMethods', { updateScore: store.updateScore, resetScore: store.resetScore })
 provide('robotStatus', computed(() => store.robotStatusFlags))
 provide('updateRobotStatus', store.updateRobotStatusFlags)
 
-async function openMenu(target: Page = 'home') {
+async function openMenu(target: Page = 'settings') {
+  // Mutual exclusion with Setup Wizard
+  store.isSettingsVisible = false
   page.value = target
   menuOpen.value = true
   // Release before the dialog takes focus or a pending input frame runs.
@@ -45,10 +67,16 @@ async function openMenu(target: Page = 'home') {
   if (menuOpen.value && !menu.value?.open) menu.value?.showModal()
 }
 function closeMenu() {
+  dashboard.value?.cancelHotkeyRecording?.()
   menuOpen.value = false
   menu.value?.close()
   // Returning to the cockpit never arms control.
   void nextTick(() => { if (!menuOpen.value) menuTrigger.value?.focus({ preventScroll: true }) })
+}
+function openSetupWizard(step?: WizardStepKey) {
+  closeMenu()
+  dashboard.value?.releaseControl()
+  dashboard.value?.openSettings(step)
 }
 function openDashboardSettings(tab: 'video' | 'network' | 'robot' | 'display') {
   closeMenu()
@@ -68,9 +96,95 @@ function leaveWorkbench() {
 }
 function setCustomHudMode(enabled: boolean) {
   customHudMode.value = enabled
+  setupConfigStore.updateDisplayDraft({ hudPresentation: enabled ? 'custom' : 'compact' })
   localStorage.setItem('bnguclient.hudPresentation', enabled ? 'custom' : 'compact')
 }
+
+const emptyDashboardConfig = (): DashboardLayoutConfig => ({
+  name: '默认配置',
+  version: '1.0',
+  createdAt: '',
+  modifiedAt: '',
+  panels: []
+})
+
+const customSettingsBridge: CustomSettingsBridge = {
+  openSetupWizard,
+  customHudMode,
+  setCustomHudMode,
+  focusMode,
+  toggleFocusMode: () => {
+    focusMode.value = !focusMode.value
+  },
+  openWorkbench,
+  openCrosshairSettings: () => {
+    closeMenu()
+    dashboard.value?.openCrosshairSettings?.()
+  },
+  toggleHudEdit: () => {
+    closeMenu()
+    dashboard.value?.toggleHudEdit?.()
+  },
+  videoZoom: computed(() => dashboard.value?.videoZoom ?? setupConfigStore.draft.common.display.videoZoom),
+  setVideoZoom: (value: number) => {
+    dashboard.value?.setVideoZoom?.(value)
+  },
+  resetVideoZoom: () => {
+    dashboard.value?.resetZoom?.()
+  },
+  codecOptions: computed(() => dashboard.value?.codecOptions ?? []),
+  udpDecoderBackendLabel: computed(() => dashboard.value?.udpDecoderBackendLabel ?? '未启动'),
+  udpOutputResolutionLabel: computed(() => dashboard.value?.udpOutputResolutionLabel ?? '未就绪'),
+  udpRuntimePhase: computed(() => dashboard.value?.udpRuntimePhase ?? 'idle'),
+  udpRuntimeLabel: computed(() => dashboard.value?.udpRuntimeLabel ?? '未启动'),
+  startUdpStream: (snapshot: ValidatedUdpSnapshot) => {
+    dashboard.value?.startUdpStream?.(snapshot)
+  },
+  stopUdpStream: () => {
+    dashboard.value?.stopUdpStream?.()
+  },
+  handleVideoConnected: (connected: boolean) => {
+    dashboard.value?.handleVideoConnected?.(connected)
+  },
+  handleRobotChange: (robotName: string) => {
+    dashboard.value?.handleRobotChange?.(robotName)
+  },
+  globalHotkeys: computed(() => dashboard.value?.globalHotkeys ?? { ...DEFAULT_GLOBAL_HOTKEYS }),
+  recordingHotkeyAction: computed(() => dashboard.value?.recordingHotkeyAction ?? null),
+  startHotkeyRecording: (action: GlobalHotkeyAction) => {
+    dashboard.value?.startHotkeyRecording?.(action)
+  },
+  cancelHotkeyRecording: () => {
+    dashboard.value?.cancelHotkeyRecording?.()
+  },
+  handleHotkeyRecorderKeydown: (event: KeyboardEvent) => {
+    dashboard.value?.handleHotkeyRecorderKeydown?.(event)
+  },
+  resetGlobalHotkeys: () => {
+    dashboard.value?.resetGlobalHotkeys?.()
+  },
+  getCurrentDashboardConfig: () => dashboard.value?.getCurrentDashboardConfig?.() ?? emptyDashboardConfig(),
+  handleDashboardConfigLoaded: (config: DashboardLayoutConfig) => {
+    dashboard.value?.handleDashboardConfigLoaded?.(config)
+  },
+  handleDashboardConfigChanged: (filename: string) => {
+    dashboard.value?.handleDashboardConfigChanged?.(filename)
+  },
+  setCurrentDashboardConfigFilename: (filename: string) => {
+    dashboard.value?.setCurrentDashboardConfigFilename?.(filename)
+  }
+}
+
+provide(CUSTOM_SETTINGS_BRIDGE_KEY, customSettingsBridge)
+
 function handleKeyDown(event: KeyboardEvent) {
+  // 快捷键录制优先截获所有按键（含 Esc、P、F10、Ctrl+1..4）
+  if (dashboard.value?.isRecordingHotkey?.()) {
+    dashboard.value.handleHotkeyRecorderKeydown(event)
+    event.stopImmediatePropagation()
+    return
+  }
+
   if (event.key === 'Escape') {
     event.preventDefault()
     event.stopImmediatePropagation()
@@ -80,11 +194,20 @@ function handleKeyDown(event: KeyboardEvent) {
     }
     else if (dashboard.value?.dismissOverlay()) return
     else if (workbenchMode.value) leaveWorkbench()
-    else void openMenu()
+    else void openMenu('settings')
     return
   }
+
   const editing = event.target instanceof HTMLElement && Boolean(event.target.closest('input, textarea, select, [contenteditable="true"]'))
   if (editing) return
+
+  if (menuOpen.value && event.code === toggleSettingsKeyCode.value && !event.repeat) {
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    openSetupWizard()
+    return
+  }
+
   if (event.ctrlKey && /^[1-4]$/.test(event.key)) {
     event.preventDefault()
     event.stopImmediatePropagation()
@@ -99,7 +222,10 @@ function handleKeyDown(event: KeyboardEvent) {
 }
 onMounted(() => {
   store.showRemainingTime = true
-  window.api.setF11Shortcut(localStorage.getItem('bnguclient.f11Enabled') !== '0')
+  const f11Enabled =
+    setupConfigStore.draft.common.display.f11Enabled &&
+    localStorage.getItem('bnguclient.f11Enabled') !== '0'
+  window.api.setF11Shortcut(f11Enabled)
   stopWindowState = window.api.onMaximizedStateChanged?.(state => { fullscreen.value = state }) ?? undefined
   window.addEventListener('keydown', handleKeyDown, true)
 })
@@ -114,11 +240,25 @@ onUnmounted(() => {
     <TitleBar v-if="!fullscreen" />
     <main class="cockpit-host" :inert="menuOpen">
       <!-- Persistent: menu navigation must not deactivate video or MQTT. -->
-      <Dashboard ref="dashboard" :interaction-blocked="menuOpen" :focus-mode="focusMode" :workbench-mode="workbenchMode" :custom-hud-mode="customHudMode" />
+      <Dashboard ref="dashboard" :interaction-blocked="menuOpen" :focus-mode="focusMode" :workbench-mode="workbenchMode" :custom-hud-mode="customHudMode" @open-custom-settings="openMenu('settings')" />
       <div class="workspace-actions">
         <button v-if="workbenchMode" class="workspace-button" @click="leaveWorkbench">完成编辑</button>
-        <button ref="menuTrigger" class="workspace-button menu-trigger" aria-label="打开操作菜单" aria-haspopup="dialog" :aria-expanded="menuOpen" @click="openMenu()">
-          <WorkspaceIcon name="menu" :size="16" /><span>菜单</span><kbd>ESC</kbd>
+        <button
+          class="workspace-button wizard-trigger"
+          aria-label="打开连接向导"
+          @click="openSetupWizard()"
+        >
+          <WorkspaceIcon name="link" :size="16" /><span>连接向导</span><kbd>{{ toggleSettingsKeyLabel }}</kbd>
+        </button>
+        <button
+          ref="menuTrigger"
+          class="workspace-button menu-trigger"
+          aria-label="打开自定义设置"
+          aria-haspopup="dialog"
+          :aria-expanded="menuOpen"
+          @click="openMenu('settings')"
+        >
+          <WorkspaceIcon name="menu" :size="16" /><span>自定义设置</span><kbd>ESC</kbd>
         </button>
       </div>
       <span v-if="focusMode" class="focus-hint">状态面板已隐藏 · F10 恢复显示</span>
@@ -126,7 +266,12 @@ onUnmounted(() => {
     <dialog ref="menu" class="workspace-menu" aria-labelledby="workspace-menu-title" @cancel.prevent="closeMenu">
       <header class="workspace-header">
         <div class="workspace-brand"><img src="/bnguclient.svg" alt="" /><strong>BNGUCLIENT</strong><span id="workspace-menu-title">/ {{ currentPage.label }}</span></div>
-        <button class="workspace-button return-button" @click="closeMenu"><span>返回画面</span><kbd>ESC</kbd><WorkspaceIcon name="close" :size="16" /></button>
+        <div class="workspace-header-actions">
+          <button class="workspace-button" @click="openSetupWizard()">
+            <WorkspaceIcon name="link" :size="16" /><span>连接向导</span><kbd>{{ toggleSettingsKeyLabel }}</kbd>
+          </button>
+          <button class="workspace-button return-button" @click="closeMenu"><span>返回画面</span><kbd>ESC</kbd><WorkspaceIcon name="close" :size="16" /></button>
+        </div>
       </header>
       <div class="workspace-body">
         <nav class="workspace-nav" aria-label="操作菜单">
@@ -137,18 +282,18 @@ onUnmounted(() => {
         </nav>
         <section class="workspace-page" :aria-label="currentPage.label">
           <div v-if="page === 'home'" class="workspace-home">
-            <h1>连接与显示设置</h1>
+            <h1>操作中心</h1>
             <p class="workspace-description">打开菜单会暂停键鼠控制，视频和状态数据继续接收。返回画面后需手动启用控制。</p>
             <div class="workspace-summary" :class="{ connected: connection.connected }"><i />{{ connection.connected ? 'MQTT 已连接' : 'MQTT 未连接' }}<span>机器人编号 {{ connection.activeClientId ?? '—' }}</span></div>
             <div class="workspace-shortcuts">
-              <button @click="openDashboardSettings('network')"><WorkspaceIcon name="link" /><strong>连接配置</strong><span>设置数据连接地址和视频接收端口</span><WorkspaceIcon name="arrow" :size="16" /></button>
-              <button @click="openDashboardSettings('video')"><WorkspaceIcon name="focus" /><strong>视频与显示</strong><span>视频源、摄像头与画面设置</span><WorkspaceIcon name="arrow" :size="16" /></button>
+              <button @click="openDashboardSettings('network')"><WorkspaceIcon name="link" /><strong>连接向导</strong><span>按步骤配置规则、身份、MQTT 与 UDP 图传</span><WorkspaceIcon name="arrow" :size="16" /></button>
+              <button @click="page = 'settings'"><WorkspaceIcon name="settings" /><strong>自定义设置</strong><span>HUD、准星、显示、快捷键、解码与调试选项</span><WorkspaceIcon name="arrow" :size="16" /></button>
               <button @click="page = 'telemetry'"><WorkspaceIcon name="telemetry" /><strong>机器人状态</strong><span>查看血量、模块状态和更新时间</span><WorkspaceIcon name="arrow" :size="16" /></button>
               <button @click="page = 'data'"><WorkspaceIcon name="data" /><strong>自定义数据</strong><span>查看电控发送的自定义数据</span><WorkspaceIcon name="arrow" :size="16" /></button>
             </div>
             <div class="workspace-tools">
               <section><h2>画面与状态面板</h2><p>当前使用{{ customHudMode ? '自定义面板' : '紧凑状态面板' }}。可切换显示方式，或编辑血条、小地图等面板的位置和内容。</p><div class="workspace-tool-actions"><button class="workspace-button" @click="focusMode = !focusMode">{{ focusMode ? '显示状态面板' : '隐藏状态面板' }} <kbd>F10</kbd></button><button class="workspace-button" @click="setCustomHudMode(!customHudMode)">{{ customHudMode ? '使用紧凑面板' : '使用自定义面板' }}</button><button class="workspace-button" @click="openWorkbench">编辑面板布局</button></div></section>
-              <section><p class="workspace-eyebrow">快捷键</p><dl><div><dt>Esc</dt><dd>打开 / 关闭菜单；优先退出当前弹窗或编辑</dd></div><div><dt>Ctrl + 1…4</dt><dd>操作中心 / 机器人状态 / 自定义数据 / 系统设置</dd></div><div><dt>F11</dt><dd>切换全屏（可在系统设置中关闭）</dd></div></dl></section>
+              <section><p class="workspace-eyebrow">快捷键</p><dl><div><dt>{{ toggleSettingsKeyLabel }}</dt><dd>打开 / 关闭连接配置向导（可在自定义设置修改）</dd></div><div><dt>Esc</dt><dd>打开 / 关闭自定义设置；优先退出子弹窗或快捷键录制</dd></div><div><dt>F8 / F10 / F11</dt><dd>弹丸购买 / 隐藏状态面板 / 切换全屏</dd></div></dl></section>
             </div>
           </div>
           <KeepAlive><component :is="components[page]" v-if="page !== 'home'" :key="page" ref="activeTool" /></KeepAlive>
@@ -163,6 +308,7 @@ onUnmounted(() => {
 .workspace-root { --workspace-accent: #b1dfe5; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; color: #e0edf0; background: #081117; }
 .cockpit-host { position: relative; flex: 1; min-height: 0; }
 .workspace-actions { position: absolute; top: 24px; right: 28px; z-index: 150; display: flex; gap: 10px; }
+.workspace-header-actions { display: flex; align-items: center; gap: 10px; }
 .workspace-button { display: inline-flex; align-items: center; justify-content: center; gap: 10px; min-height: 38px; padding: 8px 14px; color: #d8e9ed; background: #101d25df; border: 1px solid #6d8e9a66; border-radius: 4px; cursor: pointer; font: inherit; font-size: 12px; }
 .workspace-button:hover { background: #253d49; border-color: #b1dfe5; }
 kbd { font-family: var(--font-tech-mono); font-size: 11px; color: #acc3cc; }

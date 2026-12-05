@@ -9,13 +9,14 @@ import {
   watch
 } from 'vue'
 import { storeToRefs } from 'pinia'
+import type { WizardStepKey } from '@core/rules/configSchema'
 import CrosshairSettings, { type CrosshairConfig } from '@/ui/settings/CrosshairSettings.vue'
 import AmmoPurchaseMenu from '@/ui/control/AmmoPurchaseMenu.vue'
 import RemoteAmmoPurchaseMenu from '@/ui/control/RemoteAmmoPurchaseMenu.vue'
 import RoboControl from '@/ui/control/RoboControl.vue'
 import CockpitOverlay from '@/ui/cockpit/CockpitOverlay.vue'
 import CockpitViewport from '@/ui/cockpit/CockpitViewport.vue'
-import CockpitSettingsDialog from '@/ui/cockpit/CockpitSettingsDialog.vue'
+import SetupWizardDialog from '@/ui/setup/SetupWizardDialog.vue'
 import CockpitHudWorkspace from '@/ui/hud/CockpitHudWorkspace.vue'
 import {
   useCockpitVideo,
@@ -26,14 +27,16 @@ import { useCockpitInput } from '@/ui/cockpit/useCockpitInput'
 import { useCockpitHud } from '@/ui/hud/useCockpitHud'
 import RobotActionHint from '@/ui/control/RobotActionHint.vue'
 import type { RobotConfigFile, RobotConfigResult } from '@/config/robot-config'
+import type { ValidatedUdpSnapshot } from '@/communication/udp/udpEndpoint'
 
-// 导入 Pinia Store 与会话控制器
+// 导入 Pinia Store、配置向导 Store 与会话控制器
 import { useDashboardStore } from '@/state'
 import { useTelemetryView } from '@/telemetry/useTelemetryView'
 import { useRobotSelectionStore } from '@/state/ui/robotSelectionStore'
 import { useConnectionStore } from '@/state/telemetry/connectionStore'
 import { competitionRuleManager } from '@/app/competitionRules'
 import { mqttSessionController } from '@/app/mqttSessionLifecycle'
+import { setupConfigStore } from '@/app/setupConfigStore'
 import { formatMqttBrokerUrl } from '@/communication/mqtt/mqttEndpoint'
 
 const props = withDefaults(
@@ -50,6 +53,10 @@ const props = withDefaults(
     customHudMode: false
   }
 )
+
+const emit = defineEmits<{
+  (e: 'open-custom-settings'): void
+}>()
 
 const store = useDashboardStore()
 const telemetry = useTelemetryView()
@@ -84,24 +91,91 @@ const mqttConfig = computed({
 })
 
 let mqttAutoConnectAttempted = false
+const wizardStep = ref<WizardStepKey>('rule')
+const currentConfigFilename = ref('')
 const mqttActiveClientId = computed(() => connectionStore.activeClientId)
 const robotConfig = ref<RobotConfigFile | null>(null)
 const currentRobotConfig = ref<RobotConfigResult | null>(null)
 
 function getMqttClientIdForConnection(): string | undefined {
-  const posClientId = activeOperatorPosition.value?.clientId
-  const rawClientId = posClientId ?? mqttConfig.value.clientId.trim()
-  if (!rawClientId) return undefined
-  return activeRule.value.parseClientId(rawClientId) !== null ? rawClientId : undefined
+  const derivedClientId = setupConfigStore.derivedOperatorIdentity.value?.clientId
+  const posClientId = derivedClientId ?? activeOperatorPosition.value?.clientId
+  if (!posClientId) return undefined
+  return activeRule.value.parseClientId(posClientId) !== null ? posClientId : undefined
 }
 
+// 同步配置向导 Store 到 Pinia 运行视图状态（单向由共享配置驱动，不持久化密码与运行态）
 watch(
-  [activeRule, activeOperatorPosition],
-  ([rule, position]) => {
+  [
+    activeRule,
+    activeOperatorPosition,
+    () => setupConfigStore.draft.common.mqtt.brokerUrl,
+    () => setupConfigStore.draft.common.mqtt.port,
+    () => setupConfigStore.draft.common.mqtt.username,
+    () => setupConfigStore.derivedOperatorIdentity.value?.clientId
+  ],
+  ([rule, position, brokerUrl, port, username, derivedClientId]) => {
+    const parsedPort =
+      typeof port === 'number' && Number.isFinite(port) ? port : store.mqttConfig.port
     mqttConfig.value = {
       ...mqttConfig.value,
-      clientId: position?.clientId ?? '',
+      brokerUrl,
+      port: parsedPort,
+      username,
+      clientId: derivedClientId ?? position?.clientId ?? '',
       topics: [...rule.defaultMqttConfig.topics]
+    }
+  },
+  { immediate: true }
+)
+
+watch(
+  () => setupConfigStore.draft.common.udp,
+  (udpDraft) => {
+    const numericPort =
+      typeof udpDraft.port === 'number' && Number.isFinite(udpDraft.port)
+        ? udpDraft.port
+        : store.udpConfig.port
+    store.videoSource = udpDraft.videoSource
+    store.selectedCameraId = udpDraft.selectedCameraId
+    store.videoFilePath = udpDraft.videoFilePath
+    store.udpConfig = {
+      host: udpDraft.host,
+      sourceHost: udpDraft.sourceHost,
+      port: numericPort,
+      bufferSize: udpDraft.bufferSize,
+      codec: udpDraft.codec,
+      renderer: udpDraft.renderer
+    }
+  },
+  { immediate: true, deep: true }
+)
+
+watch(
+  () => setupConfigStore.draft.common.display.debugMode,
+  (debugMode) => {
+    if (store.isDebugMode !== debugMode) {
+      store.isDebugMode = debugMode
+    }
+  },
+  { immediate: true }
+)
+
+watch(
+  () => store.isDebugMode,
+  (debugMode) => {
+    if (setupConfigStore.draft.common.display.debugMode !== debugMode) {
+      setupConfigStore.updateDisplayDraft({ debugMode })
+    }
+  }
+)
+
+watch(
+  () => setupConfigStore.activeRuleDraft.value.viewRobotName,
+  (viewRobotName) => {
+    if (viewRobotName && selectedRobot.value !== viewRobotName) {
+      selectedRobot.value = viewRobotName
+      void robotSelection.selectRobot(viewRobotName)
     }
   },
   { immediate: true }
@@ -131,21 +205,34 @@ const {
   codecOptions,
   udpDecoderBackendLabel,
   udpOutputResolutionLabel,
+  udpRuntimePhase,
+  udpRuntimeLabel,
+  udpLastError,
   handleVideoConnected,
-  connect,
+  startUdpWithSnapshot,
+  stopUdpStream,
+  setVideoZoom,
   zoomIn: handleZoomIn,
   zoomOut: handleZoomOut,
   resetZoom
 } = cockpitVideo
 
+setVideoZoom(setupConfigStore.draft.common.display.videoZoom)
+
+watch(videoZoom, (zoom) => {
+  if (Math.abs(setupConfigStore.draft.common.display.videoZoom - zoom) > 0.001) {
+    setupConfigStore.updateDisplayDraft({ videoZoom: zoom })
+  }
+})
+
 // ==================== 组件引用 ====================
 const roboControlRef = ref<InstanceType<typeof RoboControl> | null>(null)
-const settingsDialogRef = ref<InstanceType<typeof CockpitSettingsDialog> | null>(null)
+const setupWizardRef = ref<InstanceType<typeof SetupWizardDialog> | null>(null)
 const robotActionHintRef = ref<InstanceType<typeof RobotActionHint> | null>(null)
 
 // ==================== 三、HUD 与编辑工作台模块 ====================
 const cockpitHud = useCockpitHud({
-  getCurrentConfigFilename: () => settingsDialogRef.value?.currentConfigFilename || ''
+  getCurrentConfigFilename: () => currentConfigFilename.value
 })
 const {
   contextMenu,
@@ -191,7 +278,6 @@ const {
   controlOutput,
   armControl,
   releaseControl,
-  openSettings,
   dismissOverlay,
   handleRoboControlFrame,
   handleCaptureChange,
@@ -200,11 +286,59 @@ const {
   viewportHotkeyLabels,
   formatHotkey,
   startHotkeyRecording,
+  cancelHotkeyRecording,
   handleHotkeyRecorderKeydown,
   resetGlobalHotkeys
 } = cockpitInput
 
-defineExpose({ releaseControl, openSettings, dismissOverlay })
+function mapToWizardStep(
+  stepOrTab?: WizardStepKey | 'video' | 'network' | 'robot' | 'display' | 'hotkeys'
+): WizardStepKey {
+  switch (stepOrTab) {
+    case 'rule':
+    case 'identity':
+    case 'mqtt':
+    case 'udp':
+    case 'confirm':
+      return stepOrTab
+    case 'robot':
+      return 'identity'
+    case 'network':
+      return 'mqtt'
+    case 'video':
+      return 'udp'
+    case 'display':
+    case 'hotkeys':
+      return 'confirm'
+    default:
+      return wizardStep.value || 'rule'
+  }
+}
+
+function openSettings(
+  stepOrTab?: WizardStepKey | 'video' | 'network' | 'robot' | 'display' | 'hotkeys'
+): void {
+  releaseControl()
+  wizardStep.value = mapToWizardStep(stepOrTab)
+  isSettingsVisible.value = true
+}
+
+function openCrosshairSettings(): void {
+  releaseControl()
+  isCrosshairSettingsVisible.value = true
+}
+
+function toggleHudEdit(): void {
+  isHudInteractive.value = !isHudInteractive.value
+}
+
+function setCurrentDashboardConfigFilename(filename: string): void {
+  currentConfigFilename.value = filename
+}
+
+function isRecordingHotkey(): boolean {
+  return recordingHotkeyAction.value !== null
+}
 
 // ==================== 驾驶舱动作与连接意图执行 ====================
 function handleRobotConfigLoaded(config: RobotConfigResult | null): void {
@@ -214,6 +348,7 @@ function handleRobotConfigLoaded(config: RobotConfigResult | null): void {
 
 function handleRobotChange(robotName: string): void {
   selectedRobot.value = robotName
+  setupConfigStore.updateRuleField('viewRobotName', robotName)
   void robotSelection.selectRobot(robotName)
   console.log('[Dashboard] 机器人选择已更新:', robotName)
 }
@@ -223,14 +358,28 @@ async function connectMqtt(options: { auto?: boolean; reason?: string } = {}): P
     console.error('[MQTT] API 不可用')
     return
   }
-  if (!useLocalBroker.value && settingsDialogRef.value?.mqttEndpointValid === false) return
 
-  const endpointPort = useLocalBroker.value ? localBrokerPort.value : mqttConfig.value.port
+  if (!useLocalBroker.value) {
+    if (!setupConfigStore.canConnectMqtt.value) return
+  } else if (!setupConfigStore.derivedOperatorIdentity.value) {
+    return
+  }
+
+  const resolvedEndpoint = setupConfigStore.mqttEndpointValidation.value
+  const endpointPort = useLocalBroker.value
+    ? localBrokerPort.value
+    : resolvedEndpoint.ok
+      ? resolvedEndpoint.port
+      : mqttConfig.value.port
   const brokerUrl = useLocalBroker.value
     ? formatMqttBrokerUrl('127.0.0.1', localBrokerPort.value)
-    : mqttConfig.value.brokerUrl
+    : resolvedEndpoint.ok
+      ? resolvedEndpoint.brokerUrl
+      : mqttConfig.value.brokerUrl
 
   const clientId = getMqttClientIdForConnection() ?? ''
+  if (!clientId) return
+
   const ruleTopics = [...activeRule.value.defaultMqttConfig.topics]
   mqttConfig.value = {
     ...mqttConfig.value,
@@ -242,8 +391,8 @@ async function connectMqtt(options: { auto?: boolean; reason?: string } = {}): P
     {
       brokerUrl,
       port: endpointPort,
-      username: mqttConfig.value.username || undefined,
-      password: mqttConfig.value.password || undefined
+      username: setupConfigStore.draft.common.mqtt.username || undefined,
+      password: setupConfigStore.runtimeMqttPassword.value || undefined
     },
     options
   )
@@ -260,9 +409,22 @@ async function retryRuleListener(): Promise<void> {
   await mqttSessionController.retryRuleListener()
 }
 
-function handleConnectAndClose(): void {
-  void connect()
-  isSettingsVisible.value = false
+function handleStartUdp(snapshot: ValidatedUdpSnapshot): void {
+  void startUdpWithSnapshot(snapshot)
+}
+
+function handleStopUdp(): void {
+  void stopUdpStream()
+}
+
+function handleConfirmAndConnect(): void {
+  const udpRes = setupConfigStore.buildValidatedUdpSnapshot()
+  if (udpRes.ok) {
+    void startUdpWithSnapshot(udpRes.snapshot)
+  }
+  if (setupConfigStore.canConnectMqtt.value) {
+    void connectMqtt({ reason: 'wizard-confirm' })
+  }
 }
 
 function handleAmmoPurchase(amount: number): void {
@@ -293,9 +455,36 @@ function handleRobotAction(action: string, params?: Record<string, unknown>): vo
   }
 }
 
-function handleReload(): void {
-  console.log('[Dashboard] 重新加载功能暂未实现')
-}
+defineExpose({
+  releaseControl,
+  openSettings,
+  dismissOverlay,
+  isRecordingHotkey,
+  handleHotkeyRecorderKeydown,
+  globalHotkeys,
+  recordingHotkeyAction,
+  startHotkeyRecording,
+  cancelHotkeyRecording,
+  resetGlobalHotkeys,
+  openCrosshairSettings,
+  toggleHudEdit,
+  videoZoom,
+  setVideoZoom,
+  resetZoom,
+  codecOptions,
+  udpDecoderBackendLabel,
+  udpOutputResolutionLabel,
+  udpRuntimePhase,
+  udpRuntimeLabel,
+  startUdpStream: handleStartUdp,
+  stopUdpStream: handleStopUdp,
+  handleVideoConnected,
+  handleRobotChange,
+  getCurrentDashboardConfig,
+  handleDashboardConfigLoaded,
+  handleDashboardConfigChanged,
+  setCurrentDashboardConfigFilename
+})
 
 // ==================== 生命周期钩子 ====================
 watch(
@@ -312,6 +501,7 @@ let isUnmounted = false
 let mqttBrokerStatusCleanup: (() => void) | null = null
 
 onMounted(async () => {
+  const mountEpoch = setupConfigStore.configEpoch.value
   console.log('[Dashboard] 组件已挂载')
 
   await initializeHudTemplates()
@@ -349,7 +539,7 @@ onMounted(async () => {
   try {
     if (window.api?.getRobotConfig) {
       const cfg = await window.api.getRobotConfig()
-      if (isUnmounted) return
+      if (isUnmounted || !setupConfigStore.isConfigEpochCurrent(mountEpoch)) return
       robotConfig.value = cfg
       console.log('[Dashboard] 机器人配置加载成功:', robotConfig.value)
     }
@@ -362,7 +552,11 @@ onMounted(async () => {
       const types = await window.api.getRobotTypes()
       if (isUnmounted) return
       robotTypes.value = types
-      if (robotTypes.value.length > 0) {
+      if (
+        setupConfigStore.isConfigEpochCurrent(mountEpoch) &&
+        !setupConfigStore.activeRuleDraft.value.viewRobotName &&
+        robotTypes.value.length > 0
+      ) {
         selectedRobot.value = robotTypes.value[0]
         console.log('[Dashboard] 默认选择机器人:', selectedRobot.value)
       }
@@ -373,14 +567,22 @@ onMounted(async () => {
 
   const { benchmarkMode } = await cockpitVideo.initialize()
   if (isUnmounted) return
-  if (
-    !benchmarkMode &&
-    window.api?.mqtt &&
-    !mqttAutoConnectAttempted &&
-    mqttStatus.value !== 'connected'
-  ) {
-    mqttAutoConnectAttempted = true
-    void connectMqtt({ auto: true })
+
+  if (!benchmarkMode) {
+    // 每次启动默认打开连接向导并恢复此前保存的配置
+    isSettingsVisible.value = true
+
+    // 仅对此前已确认且仍合法的配置保留一次启动 MQTT 自动连接尝试
+    if (
+      setupConfigStore.isConfigEpochCurrent(mountEpoch) &&
+      setupConfigStore.shouldAutoConnectMqttOnStartup.value &&
+      window.api?.mqtt &&
+      !mqttAutoConnectAttempted &&
+      mqttStatus.value !== 'connected'
+    ) {
+      mqttAutoConnectAttempted = true
+      void connectMqtt({ auto: true })
+    }
   }
 })
 
@@ -438,32 +640,28 @@ onDeactivated(() => {
       @robot-config-loaded="handleRobotConfigLoaded"
     />
 
-    <!-- 二、设置与业务菜单弹窗层 -->
-    <CockpitSettingsDialog
-      ref="settingsDialogRef"
+    <!-- 二、连接配置向导弹窗（P 键） -->
+    <SetupWizardDialog
+      ref="setupWizardRef"
       :visible="isSettingsVisible"
+      :initial-step="wizardStep"
       :codec-options="codecOptions"
       :udp-decoder-backend-label="udpDecoderBackendLabel"
       :udp-output-resolution-label="udpOutputResolutionLabel"
+      :udp-runtime-phase="udpRuntimePhase"
+      :udp-runtime-label="udpRuntimeLabel"
+      :udp-last-error="udpLastError"
       :mqtt-active-client-id="mqttActiveClientId"
-      :global-hotkeys="globalHotkeys"
-      :recording-hotkey-action="recordingHotkeyAction"
-      :get-current-dashboard-config="getCurrentDashboardConfig"
+      :toggle-wizard-key-label="viewportHotkeyLabels.toggleSettings"
       @close="isSettingsVisible = false"
-      @apply-and-connect="handleConnectAndClose"
+      @open-custom-settings="emit('open-custom-settings')"
       @connect-mqtt="connectMqtt()"
       @disconnect-mqtt="disconnectMqtt"
       @retry-rule-listener="retryRuleListener"
-      @video-connected="handleVideoConnected"
+      @start-udp="handleStartUdp"
+      @stop-udp="handleStopUdp"
+      @confirm-and-connect="handleConfirmAndConnect"
       @robot-change="handleRobotChange"
-      @open-crosshair-settings="isCrosshairSettingsVisible = true"
-      @toggle-hud-edit="isHudInteractive = !isHudInteractive"
-      @reload-ui="handleReload"
-      @start-hotkey-recording="startHotkeyRecording"
-      @hotkey-recorder-keydown="handleHotkeyRecorderKeydown"
-      @reset-global-hotkeys="resetGlobalHotkeys"
-      @dashboard-config-loaded="handleDashboardConfigLoaded"
-      @dashboard-config-changed="handleDashboardConfigChanged"
     />
 
     <!-- 准星设置弹窗 -->
@@ -521,7 +719,7 @@ onDeactivated(() => {
       </button>
       <span>{{
         isMouseCaptured
-          ? 'Esc 菜单 / 按住 Backspace 临时释放'
+          ? 'Esc 自定义设置 / 按住 Backspace 临时释放'
           : connectionStore.connected
             ? '返回视野后需手动启用'
             : '请先建立 MQTT 连接'

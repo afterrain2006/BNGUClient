@@ -36,7 +36,7 @@ const props = withDefaults(
 )
 
 const emit = defineEmits<{
-  (e: 'open-settings', tab: 'video' | 'network' | 'robot' | 'display'): void
+  (e: 'open-settings', step?: 'rule' | 'identity' | 'mqtt' | 'udp' | 'confirm'): void
 }>()
 
 const videoAreaEl = ref<HTMLElement | null>(null)
@@ -221,9 +221,9 @@ const showUdpWaitStats = computed(() => {
     <div v-if="!video.wasConnected.value" class="cockpit-standby">
       <span class="standby-reticle">+</span>
       <h1>等待图传接入</h1>
-      <p>{{ video.isConnecting.value ? video.videoStatus.value : '在连接配置中选择视频来源。' }}</p>
-      <button :disabled="video.isConnecting.value" @click="emit('open-settings', 'network')">
-        {{ video.isConnecting.value ? '正在连接…' : '配置图传与连接' }}
+      <p>{{ video.isConnecting.value ? video.videoStatus.value : '在连接向导中配置并启动 UDP 视频图传。' }}</p>
+      <button :disabled="video.isConnecting.value" @click="emit('open-settings', 'udp')">
+        {{ video.isConnecting.value ? '正在连接…' : '打开连接向导' }}
       </button>
     </div>
     <div v-else-if="video.videoStatus.value" class="video-status-overlay">

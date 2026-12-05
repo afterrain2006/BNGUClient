@@ -72,7 +72,7 @@ export const GLOBAL_HOTKEY_GROUPS: Array<{
   {
     title: '界面',
     actions: [
-      { action: 'toggleSettings', label: '设置菜单', description: '打开或关闭 P 键设置菜单' },
+      { action: 'toggleSettings', label: '连接向导', description: '打开或关闭连接配置向导（默认 P 键）' },
       { action: 'exitHudEdit', label: '退出 HUD 编辑', description: '关闭 HUD 编辑模式' },
       { action: 'crosshairSettings', label: '准星设置', description: '打开或关闭准星设置窗口' }
     ]
@@ -186,6 +186,7 @@ export interface UseCockpitInputOptions {
   onZoomIn: () => void
   onZoomOut: () => void
   onZoomReset: () => boolean
+  onToggleSettings?: () => void
   controlOutput?: ReturnType<typeof createClientControlOutput>
   sessionController?: typeof mqttSessionController
   ruleManager?: typeof competitionRuleManager
@@ -386,7 +387,7 @@ export function useCockpitInput(options: UseCockpitInputOptions) {
     exitControlMode(wasActive)
   }
 
-  function openSettings(tab: 'video' | 'network' | 'robot' | 'display' | 'hotkeys'): void {
+  function openSettings(tab: 'video' | 'network' | 'robot' | 'display' | 'hotkeys' = 'network'): void {
     releaseControl()
     activeTab.value = tab
     isSettingsVisible.value = true
@@ -478,7 +479,14 @@ export function useCockpitInput(options: UseCockpitInputOptions) {
   function runGlobalHotkeyAction(action: GlobalHotkeyAction, event?: KeyboardEvent): void {
     switch (action) {
       case 'toggleSettings':
-        isSettingsVisible.value = !isSettingsVisible.value
+        if (options.onToggleSettings) {
+          options.onToggleSettings()
+        } else {
+          if (!isSettingsVisible.value) {
+            releaseControl()
+          }
+          isSettingsVisible.value = !isSettingsVisible.value
+        }
         break
       case 'exitHudEdit':
         if (isHudInteractive.value) {
@@ -551,6 +559,12 @@ export function useCockpitInput(options: UseCockpitInputOptions) {
   function startHotkeyRecording(action: GlobalHotkeyAction): void {
     releaseControl()
     recordingHotkeyAction.value = action
+  }
+
+  function cancelHotkeyRecording(): boolean {
+    if (!recordingHotkeyAction.value) return false
+    recordingHotkeyAction.value = null
+    return true
   }
 
   function handleHotkeyRecorderKeydown(event: KeyboardEvent): void {
@@ -642,6 +656,7 @@ export function useCockpitInput(options: UseCockpitInputOptions) {
     viewportHotkeyLabels,
     formatHotkey,
     startHotkeyRecording,
+    cancelHotkeyRecording,
     handleHotkeyRecorderKeydown,
     resetGlobalHotkeys,
     handleKeyDown,
