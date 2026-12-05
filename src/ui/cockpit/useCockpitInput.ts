@@ -8,6 +8,7 @@ import {
 import { storeToRefs } from 'pinia'
 import { neutralOperatorInput, type OperatorInput } from '@core/contracts/OperatorInput'
 import { createClientControlOutput } from '@/app/clientControlOutput'
+import { competitionRuleManager } from '@/app/competitionRules'
 import { mqttSessionController } from '@/app/rm2026RuleLifecycle'
 import { useDashboardStore } from '@/state'
 import { useConnectionStore } from '@/state/telemetry/connectionStore'
@@ -185,6 +186,9 @@ export interface UseCockpitInputOptions {
   onZoomIn: () => void
   onZoomOut: () => void
   onZoomReset: () => boolean
+  controlOutput?: ReturnType<typeof createClientControlOutput>
+  sessionController?: typeof mqttSessionController
+  ruleManager?: typeof competitionRuleManager
 }
 
 export function useCockpitInput(options: UseCockpitInputOptions) {
@@ -307,29 +311,79 @@ export function useCockpitInput(options: UseCockpitInputOptions) {
   )
 
   // ==================== 控制输出与会话生命周期绑定 ====================
-  const controlOutput = createClientControlOutput()
+  const sessionController = options.sessionController ?? mqttSessionController
+  const ruleManager = options.ruleManager ?? competitionRuleManager
+  const controlOutput =
+    options.controlOutput ??
+    createClientControlOutput(undefined, {
+      sessionController,
+      ruleManager
+    })
+
+  const controlConnectionIdentity = computed<string | null>(() => {
+    const sessionState = sessionController.state
+    const stamp = sessionState.connectionStamp
+    const clientId = sessionState.activeClientId
+    if (
+      !connectionStore.connected ||
+      !sessionState.connected ||
+      sessionState.teardownInProgress ||
+      !clientId ||
+      connectionStore.activeClientId !== clientId ||
+      !stamp
+    ) {
+      return null
+    }
+    return `${ruleManager.state.sessionEpoch}:${ruleManager.state.activeRuleId}:${clientId}:${stamp.sessionId}:${stamp.connectionRevision}`
+  })
 
   const stopControlConnectionWatch = watch(
-    () => [connectionStore.connected, connectionStore.activeClientId] as const,
-    ([connected, clientId]) => controlOutput.sender.setConnection(connected ? clientId : null),
+    controlConnectionIdentity,
+    (identity) => controlOutput.sender.setConnection(identity),
     { immediate: true, flush: 'sync' }
   )
+
+  let releasingLocally = false
+  let neutralDispatchedInRelease = false
+
+  function sendNeutralControlFrame(): void {
+    neutralDispatchedInRelease = true
+    controlOutput.sender.send(neutralOperatorInput(), {
+      force: true,
+      cancelInFlight: true
+    })
+  }
+
+  function exitControlMode(wasActive: boolean): void {
+    controlArmed.value = false
+    neutralDispatchedInRelease = false
+    options.exitCapture()
+    if (wasActive && !neutralDispatchedInRelease) {
+      sendNeutralControlFrame()
+    }
+  }
 
   function armControl(): boolean {
     if (activeFocusOwner.value !== 'cockpit-control') {
       controlArmed.value = false
       return false
     }
-    controlArmed.value = mqttSessionController.armControl()
+    controlArmed.value = sessionController.armControl()
     return controlArmed.value
   }
 
   function releaseControl(): void {
+    const wasActive = controlArmed.value || isMouseCaptured.value
     controlArmed.value = false
-    if (mqttSessionController.state.controlArmed) {
-      mqttSessionController.releaseControl()
+    if (sessionController.state.controlArmed) {
+      releasingLocally = true
+      try {
+        sessionController.releaseControl()
+      } finally {
+        releasingLocally = false
+      }
     }
-    options.exitCapture()
+    exitControlMode(wasActive)
   }
 
   function openSettings(tab: 'video' | 'network' | 'robot' | 'display' | 'hotkeys'): void {
@@ -338,10 +392,10 @@ export function useCockpitInput(options: UseCockpitInputOptions) {
     isSettingsVisible.value = true
   }
 
-  const stopSessionReleaseControlSub = mqttSessionController.onReleaseControl(() => {
-    controlArmed.value = false
-    options.exitCapture()
-    controlOutput.sender.setConnection(null)
+  const stopSessionReleaseControlSub = sessionController.onReleaseControl(() => {
+    if (releasingLocally) return
+    const wasActive = controlArmed.value || isMouseCaptured.value
+    exitControlMode(wasActive)
   })
 
   // 打开菜单、进入编辑、录制快捷键、断线或切换操控位时立即退出操控
@@ -360,19 +414,20 @@ export function useCockpitInput(options: UseCockpitInputOptions) {
     { flush: 'sync' }
   )
   watch(
-    () => [connectionStore.connected, connectionStore.activeClientId],
+    controlConnectionIdentity,
     () => releaseControl(),
     { flush: 'sync' }
   )
 
   function handleRoboControlFrame(frame: OperatorInput): void {
+    if (!isRoboControlEnabled.value) return
     controlOutput.sender.send(frame)
   }
 
   function handleCaptureChange(captured: boolean): void {
     isMouseCaptured.value = captured
     if (!captured) {
-      controlOutput.sender.send(neutralOperatorInput(), { force: true })
+      sendNeutralControlFrame()
     }
     console.log('[CockpitInput] 鼠标捕获状态:', captured ? '已捕获' : '已释放')
   }

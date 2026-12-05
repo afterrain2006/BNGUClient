@@ -404,17 +404,17 @@ export function createMqttSessionController(options: MqttSessionControllerOption
       state.status === 'reconnecting' ||
       state.teardownInProgress
 
-    // 1. 立即退出操控并释放键鼠捕获
-    releaseControl()
-
-    // 2. 立即撤销当前授权会话并推进代次与版本栅栏
+    // 1. 立即撤销当前授权会话并推进代次与版本栅栏，清空连接凭证后再退出操控
     authorizedSession = null
     attemptSeq += 1
     teardownFenceRevision = Math.max(teardownFenceRevision, lastSeenBackendRevision)
 
-    // 3. 立即停止规则监听并清空旧会话遥测数据与联机状态
+    // 2. 立即停止规则监听并清空旧会话遥测数据与联机状态
     lifecycle.stopSession()
     applyConnectionState('disconnected', false, null, 0)
+
+    // 3. 立即退出操控并释放键鼠捕获
+    releaseControl()
 
     if (!hadActiveOrPending) {
       return Promise.resolve()
@@ -524,11 +524,11 @@ export function createMqttSessionController(options: MqttSessionControllerOption
 
     if (!isSessionContextCurrentlyValid(auth)) {
       teardownFenceRevision = Math.max(teardownFenceRevision, rawStatus.revision)
-      releaseControl()
       lifecycle.stopSession()
       if (state.status !== 'error' || rawIsActive) {
         applyConnectionState('disconnected', false, null, 0)
       }
+      releaseControl()
       if (rawIsActive && !state.teardownInProgress) {
         // 旧会话迟到的 connected / connecting / reconnecting 状态：强制终止旧连接，绝不恢复联机或启动新规则
         void beginTeardown('unauthorized-late-status', true, latestConnectAttemptId)
@@ -545,29 +545,28 @@ export function createMqttSessionController(options: MqttSessionControllerOption
     }
 
     if (rawStatus.status === 'reconnecting') {
-      releaseControl()
       lifecycle.reconcile({
         ...rawStatus,
         connected: false,
         clientId: null
       })
       applyConnectionState('reconnecting', false, null, rawStatus.reconnectAttempt ?? 1)
+      releaseControl()
       return
     }
 
     if (rawStatus.status === 'connecting') {
-      releaseControl()
       lifecycle.reconcile({
         ...rawStatus,
         connected: false,
         clientId: null
       })
       applyConnectionState('connecting', false, null, 0)
+      releaseControl()
       return
     }
 
     // 'disconnected' or 'error'
-    releaseControl()
     backendHasActiveOrPendingSession = false
     const nextUiStatus: MqttUiStatus = rawStatus.status === 'error' ? 'error' : 'disconnected'
     lifecycle.reconcile({
@@ -576,6 +575,7 @@ export function createMqttSessionController(options: MqttSessionControllerOption
       clientId: null
     })
     applyConnectionState(nextUiStatus, false, null, 0)
+    releaseControl()
   }
 
   async function connect(

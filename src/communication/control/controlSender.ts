@@ -43,10 +43,20 @@ export function createControlSender(options: {
       pending = null
       sendingGeneration = undefined
     },
-    send(input: OperatorInput, options: { force?: boolean } = {}): void {
+    send(
+      input: OperatorInput,
+      sendOptions: { force?: boolean; cancelInFlight?: boolean } = {}
+    ): void {
       if (disposed || connection === null) return
+      if (sendOptions.cancelInFlight) {
+        generation += 1
+        pending = null
+        sendingGeneration = undefined
+        void dispatch(input, generation)
+        return
+      }
       if (sendingGeneration === generation) {
-        pending = options.force || !pending ? input : mergeOperatorInputs(pending, input)
+        pending = sendOptions.force || !pending ? input : mergeOperatorInputs(pending, input)
       } else {
         void dispatch(input, generation)
       }

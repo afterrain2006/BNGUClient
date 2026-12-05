@@ -156,6 +156,51 @@ test('failed publish is reported, then latest pending input can proceed', async 
   sender.dispose()
 })
 
+test('cancelInFlight drops an in-flight regular frame before publish and immediately dispatches neutral', async () => {
+  const encodeGate = deferred()
+  const published = []
+  let encodeCount = 0
+  const sender = createControlSender({
+    rule: {
+      inputPolicy: createRm2026ControlRule().inputPolicy,
+      async encode(value) {
+        encodeCount += 1
+        if (encodeCount === 1) {
+          await encodeGate.promise
+        }
+        return [{
+          topic: 'control',
+          payload: Uint8Array.of(value.pressedKeys.length),
+          qos: 0,
+          retain: false
+        }]
+      }
+    },
+    publish: async message => {
+      published.push(message.payload[0])
+      return true
+    },
+    onError: error => assert.fail(String(error))
+  })
+  sender.setConnection('session-1')
+  sender.send(input(5, ['KeyW']))
+  // Before frame 1 finishes encoding, cancel in-flight and send forced neutral
+  sender.send(neutralOperatorInput(), { force: true, cancelInFlight: true })
+  await tick()
+  assert.deepEqual(published, [0])
+
+  // Late completion of frame 1 must NOT publish
+  encodeGate.resolve()
+  await tick()
+  assert.deepEqual(published, [0])
+
+  // New frame after manual resume publishes normally in the same connection
+  sender.send(input(7, ['KeyD', 'KeyW']))
+  await tick()
+  assert.deepEqual(published, [0, 2])
+  sender.dispose()
+})
+
 test('capture UI and generic contracts do not encode RM2026 wire fields', () => {
   const ui = readFileSync(new URL('../src/ui/control/RoboControl.vue', import.meta.url), 'utf8')
   assert.doesNotMatch(ui, /keyboardValue|KEYBOARD_BITS|MOUSE_Y_PROTOCOL_DIRECTION|rm2026|protobuf/)

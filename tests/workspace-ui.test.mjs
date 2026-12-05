@@ -4,7 +4,12 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 
+import protobuf from 'protobufjs/light.js'
+
 const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8')
+const kmSchema2027 = protobuf.Root.fromJSON(
+  JSON.parse(read('rules/rm2027/generated/mqtt-proto.json'))
+).lookupType('KeyboardMouseControl')
 
 const videoBundle = await build({
   stdin: {
@@ -18,9 +23,19 @@ const videoBundle = await build({
       import { useCockpitVideo } from '../src/ui/cockpit/useCockpitVideo'
       import { useCockpitInput } from '../src/ui/cockpit/useCockpitInput'
       import { useCockpitHud } from '../src/ui/hud/useCockpitHud'
-      import { mqttSessionController } from '../src/app/rm2026RuleLifecycle'
-      import { competitionRuleManager } from '../src/app/competitionRules'
+      import { createMqttSessionController, mqttSessionController } from '../src/app/rm2026RuleLifecycle'
+      import { createCompetitionRuleManager, competitionRuleManager } from '../src/app/competitionRules'
+      import { createActiveCompetitionControlRule, createClientControlOutput } from '../src/app/clientControlOutput'
       import { mqttAdapter } from '../src/communication/mqtt/mqttAdapter'
+      import { neutralOperatorInput } from '../core/contracts/OperatorInput'
+
+      export {
+        createMqttSessionController,
+        createCompetitionRuleManager,
+        createActiveCompetitionControlRule,
+        createClientControlOutput,
+        neutralOperatorInput
+      }
 
       export function createVideoFixture() {
         setActivePinia(createPinia())
@@ -49,7 +64,7 @@ const videoBundle = await build({
         }
       }
 
-      export function createInputFixture() {
+      export function createInputFixture(custom = {}) {
         setActivePinia(createPinia())
         const store = useDashboardStore()
         const connectionStore = useConnectionStore()
@@ -66,7 +81,7 @@ const videoBundle = await build({
             interactionBlocked,
             workbenchMode,
             isRenameModalVisible: computed(() => renameModal.visible),
-            isContextMenuVisible: computed(() => contextMenu.visible),
+            isContextMenuVisible: computed(() => contextMenu.value.visible),
             isAssemblyMenuOpen,
             isDartTargeting,
             dismissRenameModal: () => {
@@ -87,10 +102,16 @@ const videoBundle = await build({
               }
               return false
             },
-            exitCapture: () => { exitCaptureCalls += 1 },
+            exitCapture: () => {
+              exitCaptureCalls += 1
+              custom.onExitCapture?.()
+            },
             onZoomIn: () => {},
             onZoomOut: () => {},
-            onZoomReset: () => false
+            onZoomReset: () => false,
+            controlOutput: custom.controlOutput,
+            sessionController: custom.sessionController,
+            ruleManager: custom.ruleManager
           })
         )
         return {
@@ -103,8 +124,8 @@ const videoBundle = await build({
           isAssemblyMenuOpen,
           isDartTargeting,
           input,
-          mqttSessionController,
-          competitionRuleManager,
+          mqttSessionController: custom.sessionController ?? mqttSessionController,
+          competitionRuleManager: custom.ruleManager ?? competitionRuleManager,
           mqttAdapter,
           getExitCaptureCalls: () => exitCaptureCalls,
           stopScope: () => {
@@ -123,7 +144,16 @@ const videoBundle = await build({
   write: false,
   tsconfig: fileURLToPath(new URL('../tsconfig.json', import.meta.url))
 })
-const { createVideoFixture, createInputFixture, createHudFixture } = await import(
+const {
+  createVideoFixture,
+  createInputFixture,
+  createHudFixture,
+  createMqttSessionController,
+  createCompetitionRuleManager,
+  createActiveCompetitionControlRule,
+  createClientControlOutput,
+  neutralOperatorInput
+} = await import(
   `data:text/javascript;base64,${Buffer.from(videoBundle.outputFiles[0].contents).toString('base64')}`
 )
 
@@ -641,6 +671,231 @@ test('CockpitOverlay stays compact HUD while CockpitHudWorkspace and useCockpitH
     assert.equal(savedTemplateWidgets?.widgets.length, 1)
   } finally {
     panelRegistry.delete('主战术面板')
+    stopScope()
+    delete globalThis.window
+  }
+})
+
+test('same-session settings open/close stops regular frames, emits neutral, stays disarmed, resumes on manual re-arm, and drops late stale frames', async () => {
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const makeDeferred = () => {
+    let resolve
+    const promise = new Promise(done => { resolve = done })
+    return { promise, resolve }
+  }
+  const createMemoryStorage = () => {
+    const data = new Map()
+    return {
+      getItem: key => data.get(key) ?? null,
+      setItem: (key, value) => { data.set(key, String(value)) },
+      removeItem: key => { data.delete(key) }
+    }
+  }
+
+  globalThis.window = {
+    localStorage: createMemoryStorage(),
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  }
+
+  let backendRevision = 10
+  let backendSessionId = 1
+  let currentClientId = '3'
+  const published = []
+  let activeEncodeGate = null
+
+  const ruleManager = createCompetitionRuleManager({ storage: createMemoryStorage() })
+  const slot = ruleManager.activeRule.value.operatorRoleSlots.find(s => s.connectable)
+  ruleManager.selectOperatorPosition('red', slot.roleKey)
+
+  const sessionController = createMqttSessionController({
+    ruleManager,
+    transport: {
+      async connect(config) {
+        currentClientId = String(config.clientId)
+        backendRevision += 1
+        backendSessionId += 1
+        return true
+      },
+      async disconnect() {
+        backendRevision += 1
+        return true
+      },
+      async getStatus() {
+        return {
+          status: 'connected',
+          connected: true,
+          clientId: currentClientId,
+          revision: backendRevision,
+          sessionId: backendSessionId
+        }
+      }
+    },
+    startRule: async () => () => {}
+  })
+
+  const baseRule = createActiveCompetitionControlRule(ruleManager)
+  const controlRule = {
+    inputPolicy: baseRule.inputPolicy,
+    async encode(frame) {
+      if (activeEncodeGate && frame.pressedKeys.includes('KeyW')) {
+        const gate = activeEncodeGate
+        activeEncodeGate = null
+        await gate.promise
+      }
+      return baseRule.encode(frame)
+    }
+  }
+
+  const controlOutput = createClientControlOutput(controlRule, {
+    sessionController,
+    ruleManager,
+    publishRaw: async (topic, payload, connection) => {
+      published.push({
+        topic,
+        decoded: kmSchema2027.decode(payload),
+        connection: { ...connection }
+      })
+      return true
+    }
+  })
+
+  let captured = false
+  const fixture = createInputFixture({
+    controlOutput,
+    sessionController,
+    ruleManager,
+    onExitCapture: () => {
+      if (captured) {
+        captured = false
+        fixture.input.handleCaptureChange(false)
+      }
+    }
+  })
+
+  const { store, connectionStore, input, stopScope } = fixture
+  const stopConnSync = sessionController.onConnectionStateChange(snapshot => {
+    store.mqttStatus = snapshot.status
+    connectionStore.connected = snapshot.connected
+    connectionStore.activeClientId = snapshot.activeClientId
+  })
+
+  try {
+    // 1. Connect MQTT session and manually arm control
+    const connectRes = await sessionController.connect({ host: '127.0.0.1', port: 3333 })
+    assert.equal(connectRes.success, true)
+    const firstStamp = { ...sessionController.state.connectionStamp }
+    assert.equal(input.armControl(), true)
+    captured = true
+    input.handleCaptureChange(true)
+
+    // Holding KeyW sends a regular frame
+    input.handleRoboControlFrame({
+      ...neutralOperatorInput(),
+      pressedKeys: ['KeyW']
+    })
+    await tick()
+    assert.equal(published.length, 1)
+    assert.equal(published[0].topic, 'KeyboardMouseControl')
+    assert.equal(published[0].decoded.keyboardValue, 1)
+    assert.deepEqual(published[0].connection, firstStamp)
+
+    // 2. Start another held-key frame that is still encoding when settings open
+    const staleInFlightGate = makeDeferred()
+    activeEncodeGate = staleInFlightGate
+    input.handleRoboControlFrame({
+      ...neutralOperatorInput(),
+      pressedKeys: ['KeyW']
+    })
+
+    // Open settings while holding KeyW -> regular frames stop and neutral zeroing frame publishes in valid session
+    store.isSettingsVisible = true
+    assert.equal(input.controlArmed.value, false)
+    assert.equal(input.isRoboControlEnabled.value, false)
+
+    // Any further regular frames while settings are open are ignored
+    input.handleRoboControlFrame({
+      ...neutralOperatorInput(),
+      pressedKeys: ['KeyW']
+    })
+    await tick()
+
+    // Neutral frame published in the still-valid session
+    assert.equal(published.length, 2)
+    assert.equal(published[1].decoded.keyboardValue, 0)
+    assert.equal(published[1].decoded.mouseX, 0)
+    assert.equal(published[1].decoded.mouseY, 0)
+    assert.equal(published[1].decoded.leftButtonDown, false)
+    assert.deepEqual(published[1].connection, firstStamp)
+
+    // Resolve the late pre-settings KeyW encode -> must NOT publish!
+    staleInFlightGate.resolve()
+    await tick()
+    assert.equal(published.length, 2)
+
+    // 3. Close settings -> control stays disarmed; regular frames still do not publish
+    assert.equal(input.dismissOverlay(), true)
+    assert.equal(store.isSettingsVisible, false)
+    assert.equal(input.controlArmed.value, false)
+    assert.equal(input.isRoboControlEnabled.value, false)
+    input.handleRoboControlFrame({
+      ...neutralOperatorInput(),
+      pressedKeys: ['KeyD']
+    })
+    await tick()
+    assert.equal(published.length, 2)
+
+    // 4. Manually re-enable in the SAME MQTT session -> new frames publish!
+    assert.equal(input.armControl(), true)
+    captured = true
+    input.handleCaptureChange(true)
+    input.handleRoboControlFrame({
+      ...neutralOperatorInput(),
+      mouse: { deltaX: 15, deltaY: -4, wheelSteps: 0 },
+      pressedKeys: ['KeyD']
+    })
+    await tick()
+    assert.equal(published.length, 3)
+    assert.equal(published[2].decoded.keyboardValue, 8)
+    assert.equal(published[2].decoded.mouseX, 15)
+    assert.equal(published[2].decoded.mouseY, 4)
+    assert.deepEqual(published[2].connection, firstStamp)
+
+    // 5. Late old frame across session/connection revision change must be dropped (never stamped with new session)
+    const crossSessionGate = makeDeferred()
+    activeEncodeGate = crossSessionGate
+    input.handleRoboControlFrame({
+      ...neutralOperatorInput(),
+      pressedKeys: ['KeyW']
+    })
+
+    // Reconnect with the SAME clientId but a newer backend sessionId/revision
+    await sessionController.disconnect()
+    await sessionController.waitForTeardown()
+    const reconnectRes = await sessionController.connect({ host: '127.0.0.1', port: 3333 })
+    assert.equal(reconnectRes.success, true)
+    const secondStamp = { ...sessionController.state.connectionStamp }
+    assert.notDeepEqual(secondStamp, firstStamp)
+    assert.equal(input.armControl(), true)
+
+    // Old encode finishes late -> must NOT publish on old or new session
+    crossSessionGate.resolve()
+    await tick()
+    assert.equal(published.length, 3)
+
+    // New frame on new session publishes with secondStamp
+    input.handleRoboControlFrame({
+      ...neutralOperatorInput(),
+      pressedKeys: ['KeyA']
+    })
+    await tick()
+    assert.equal(published.length, 4)
+    assert.equal(published[3].decoded.keyboardValue, 4)
+    assert.deepEqual(published[3].connection, secondStamp)
+  } finally {
+    stopConnSync()
+    await sessionController.disconnect()
+    sessionController.dispose()
     stopScope()
     delete globalThis.window
   }
