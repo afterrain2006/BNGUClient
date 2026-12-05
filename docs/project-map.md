@@ -71,7 +71,7 @@ BNGUClient/
 | MQTT 原始收发与消息分发 | `src/communication/mqtt/` |
 | 按键怎样发送、松开后怎样归零 | `src/communication/control/controlSender.ts` |
 | 更换按键发出去时使用的协议 | `src/app/clientControlOutput.ts` |
-| 断线或换编号时怎样停掉旧连接的数据处理 | `src/app/rm2026RuleLifecycle.ts` |
+| 断线或换编号时怎样停掉旧连接的数据处理 | `src/app/mqttSessionLifecycle.ts` |
 | 队伍自定义字节的解析接入 | `src/communication/custom-data/` |
 | RM2026 消息字段、身份范围、键位编码 | `rules/rm2026/` |
 | 规定程序里的机器人状态、按键数据有哪些字段 | `core/models/`、`core/contracts/` |

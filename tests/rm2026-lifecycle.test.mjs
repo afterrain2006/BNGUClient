@@ -14,7 +14,7 @@ const bundle = await build({
         createRm2026RuleLifecycle,
         createMqttSessionController,
         bindMqttSessionRuntime
-      } from '../src/app/rm2026RuleLifecycle'
+      } from '../src/app/mqttSessionLifecycle'
       export { createCompetitionRuleManager } from '../src/app/competitionRules'
       export { createPinia, setActivePinia } from 'pinia'
       export { useConnectionStore } from '../src/state/telemetry/connectionStore'

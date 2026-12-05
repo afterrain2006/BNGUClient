@@ -10,7 +10,7 @@ import RoboModeSettings from '@/ui/settings/RoboModeSettings.vue'
 import { useDashboardStore } from '@/state'
 import { useConnectionStore } from '@/state/telemetry/connectionStore'
 import { competitionRuleManager } from '@/app/competitionRules'
-import { mqttSessionController } from '@/app/rm2026RuleLifecycle'
+import { mqttSessionController } from '@/app/mqttSessionLifecycle'
 import {
   DEFAULT_MQTT_HOST,
   formatMqttBrokerUrl,

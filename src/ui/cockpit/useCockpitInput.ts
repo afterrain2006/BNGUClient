@@ -9,7 +9,7 @@ import { storeToRefs } from 'pinia'
 import { neutralOperatorInput, type OperatorInput } from '@core/contracts/OperatorInput'
 import { createClientControlOutput } from '@/app/clientControlOutput'
 import { competitionRuleManager } from '@/app/competitionRules'
-import { mqttSessionController } from '@/app/rm2026RuleLifecycle'
+import { mqttSessionController } from '@/app/mqttSessionLifecycle'
 import { useDashboardStore } from '@/state'
 import { useConnectionStore } from '@/state/telemetry/connectionStore'
 

@@ -233,7 +233,7 @@ import Versions from '@/ui/common/Versions.vue'
 import ConfirmationDialog from '@/ui/common/ConfirmationDialog.vue'
 import { useDashboardStore } from '@/state'
 import { useConnectionStore } from '@/state/telemetry/connectionStore'
-import { mqttSessionController } from '@/app/rm2026RuleLifecycle'
+import { mqttSessionController } from '@/app/mqttSessionLifecycle'
 import {
   COMPETITION_RULE_LIST,
   competitionRuleManager,

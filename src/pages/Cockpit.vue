@@ -33,7 +33,7 @@ import { useTelemetryView } from '@/telemetry/useTelemetryView'
 import { useRobotSelectionStore } from '@/state/ui/robotSelectionStore'
 import { useConnectionStore } from '@/state/telemetry/connectionStore'
 import { competitionRuleManager } from '@/app/competitionRules'
-import { mqttSessionController } from '@/app/rm2026RuleLifecycle'
+import { mqttSessionController } from '@/app/mqttSessionLifecycle'
 import { formatMqttBrokerUrl } from '@/communication/mqtt/mqttEndpoint'
 
 const props = withDefaults(

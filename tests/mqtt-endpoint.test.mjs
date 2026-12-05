@@ -21,7 +21,7 @@ const bundle = await build({
         validateMqttPort
       } from '../src/communication/mqtt/mqttEndpoint'
       export { mqttAdapter } from '../src/communication/mqtt/mqttAdapter'
-      export { createMqttSessionController } from '../src/app/rm2026RuleLifecycle'
+      export { createMqttSessionController } from '../src/app/mqttSessionLifecycle'
       export { createCompetitionRuleManager } from '../src/app/competitionRules'
     `,
     resolveDir: fileURLToPath(new URL('.', import.meta.url)),
@@ -291,7 +291,7 @@ test('mqttAdapter.connect validates endpoint before invoking backend and makes z
 
 test('all connection entry points share unified mqttEndpoint validation without localhost fallback', () => {
   for (const file of [
-    'src/app/rm2026RuleLifecycle.ts',
+    'src/app/mqttSessionLifecycle.ts',
     'src/communication/mqtt/mqttAdapter.ts',
     'src/desktop/api.ts',
     'src/ui/cockpit/CockpitSettingsDialog.vue'
@@ -299,5 +299,5 @@ test('all connection entry points share unified mqttEndpoint validation without 
     assert.match(read(file), /mqttEndpoint/, file)
   }
   assert.doesNotMatch(read('src/ui/cockpit/CockpitSettingsDialog.vue'), /match\?\.\[2\]\s*\|\|\s*'127\.0\.0\.1'/)
-  assert.doesNotMatch(read('src/app/rm2026RuleLifecycle.ts'), /match\?\.\[1\]\s*\|\|\s*'127\.0\.0\.1'/)
+  assert.doesNotMatch(read('src/app/mqttSessionLifecycle.ts'), /match\?\.\[1\]\s*\|\|\s*'127\.0\.0\.1'/)
 })

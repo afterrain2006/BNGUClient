@@ -94,5 +94,5 @@ test('standalone rule bundles need no client and own identity interpretation', (
   assert.equal(parseRm2027Identity('2'), null)
   assert.equal(parseRm2027Identity('6'), null)
   assert.equal(RM2027_MQTT_CONFIG.topics.length, 23)
-  assert.doesNotMatch(read('src/app/rm2026RuleLifecycle.ts'), /selfRobotId\s*<\s*100|robotId\s*<\s*100/)
+  assert.doesNotMatch(read('src/app/mqttSessionLifecycle.ts'), /selfRobotId\s*<\s*100|robotId\s*<\s*100/)
 })

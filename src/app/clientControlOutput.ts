@@ -2,7 +2,7 @@ import { mqttAdapter, type MqttConnectionStamp } from '@/communication/mqtt/mqtt
 import type { OutboundMqttMessage } from '@core/contracts/OutboundMqttMessage'
 import type { MqttControlRule } from '@core/rules/types'
 import { createControlSender } from '@/communication/control/controlSender'
-import { mqttSessionController } from '@/app/rm2026RuleLifecycle'
+import { mqttSessionController } from '@/app/mqttSessionLifecycle'
 import { competitionRuleManager } from '@/app/competitionRules'
 
 export interface ClientControlOutputOptions {

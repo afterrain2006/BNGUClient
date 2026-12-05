@@ -168,7 +168,7 @@ npm.cmd run tauri -- dev
 | --- | --- |
 | 桌面是否收到 MQTT 原始数据 | `src/communication/mqtt/mqttAdapter.ts` |
 | 是否交给规则，是否分发到状态 | `src/communication/mqtt/mqttRuleRunner.ts` |
-| 连接切换后是否停止旧消息处理 | `src/app/rm2026RuleLifecycle.ts` |
+| 连接切换后是否停止旧消息处理 | `src/app/mqttSessionLifecycle.ts` |
 | RM2026 解码、编号和字段解释 | `rules/rm2026/` |
 | 机器人状态有没有更新 | `src/state/telemetry/robotStore.ts` |
 | 状态怎样整理给界面 | `src/telemetry/useTelemetryView.ts` |

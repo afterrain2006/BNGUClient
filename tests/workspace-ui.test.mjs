@@ -23,7 +23,7 @@ const videoBundle = await build({
       import { useCockpitVideo } from '../src/ui/cockpit/useCockpitVideo'
       import { useCockpitInput } from '../src/ui/cockpit/useCockpitInput'
       import { useCockpitHud } from '../src/ui/hud/useCockpitHud'
-      import { createMqttSessionController, mqttSessionController } from '../src/app/rm2026RuleLifecycle'
+      import { createMqttSessionController, mqttSessionController } from '../src/app/mqttSessionLifecycle'
       import { createCompetitionRuleManager, competitionRuleManager } from '../src/app/competitionRules'
       import { createActiveCompetitionControlRule, createClientControlOutput } from '../src/app/clientControlOutput'
       import { mqttAdapter } from '../src/communication/mqtt/mqttAdapter'

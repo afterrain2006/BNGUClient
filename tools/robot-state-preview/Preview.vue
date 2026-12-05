@@ -5,7 +5,7 @@ import RobotStateManager from '@/ui/cockpit/RobotStateManager.vue'
 import { useRobotStore } from '@/state/telemetry/robotStore'
 import { useRobotSelectionStore } from '@/state/ui/robotSelectionStore'
 import { useMatchStore } from '@/state/telemetry/matchStore'
-import { createRm2026RuleLifecycle } from '@/app/rm2026RuleLifecycle'
+import { createRm2026RuleLifecycle } from '@/app/mqttSessionLifecycle'
 import type { MqttRule } from '@core/rules/types'
 import mqttProto from '@rules/rm2026/generated/mqtt-proto.json'
 

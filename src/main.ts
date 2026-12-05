@@ -9,7 +9,7 @@ import { addLog } from '@/state/ui/log'
 import {
   bindMqttSessionRuntime,
   mqttSessionController
-} from '@/app/rm2026RuleLifecycle'
+} from '@/app/mqttSessionLifecycle'
 import { mqttAdapter } from '@/communication/mqtt/mqttAdapter'
 import { useRobotStore } from '@/state/telemetry/robotStore'
 import { useMatchStore } from '@/state/telemetry/matchStore'

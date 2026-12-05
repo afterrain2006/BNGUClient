@@ -2,7 +2,7 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Buffer } from 'buffer';
 import { competitionRuleManager } from '@/app/competitionRules';
-import { mqttSessionController } from '@/app/rm2026RuleLifecycle';
+import { mqttSessionController } from '@/app/mqttSessionLifecycle';
 import { resolveMqttEndpoint } from '@/communication/mqtt/mqttEndpoint';
 import { version as clientVersion } from '../../package.json';
 

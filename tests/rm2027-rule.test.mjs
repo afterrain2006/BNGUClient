@@ -21,7 +21,7 @@ const bundle = await build({
       export * from './rules/rm2026/index.ts'
       export * from './rules/rm2027/index.ts'
       export * from './src/app/competitionRules.ts'
-      export { createRm2026RuleLifecycle, createMqttSessionController } from './src/app/rm2026RuleLifecycle.ts'
+      export { createRm2026RuleLifecycle, createMqttSessionController } from './src/app/mqttSessionLifecycle.ts'
       export { createActiveCompetitionControlRule, createClientControlOutput } from './src/app/clientControlOutput.ts'
       export { useRobotStore } from './src/state/telemetry/robotStore.ts'
       export { useMatchStore } from './src/state/telemetry/matchStore.ts'
