@@ -84,7 +84,7 @@ const mqttConfig = computed({
 })
 
 let mqttAutoConnectAttempted = false
-const mqttActiveClientId = ref<string | null>(null)
+const mqttActiveClientId = computed(() => connectionStore.activeClientId)
 const robotConfig = ref<RobotConfigFile | null>(null)
 const currentRobotConfig = ref<RobotConfigResult | null>(null)
 
@@ -206,15 +206,6 @@ const {
 
 defineExpose({ releaseControl, openSettings, dismissOverlay })
 
-const stopSessionConnectionSub = mqttSessionController.onConnectionStateChange((snapshot) => {
-  mqttStatus.value = snapshot.status
-  mqttActiveClientId.value = snapshot.connected ? snapshot.activeClientId : null
-})
-
-const stopSessionInvalidateSub = mqttSessionController.onInvalidateSessionData(() => {
-  store.clearMqttMessages()
-})
-
 // ==================== 驾驶舱动作与连接意图执行 ====================
 function handleRobotConfigLoaded(config: RobotConfigResult | null): void {
   currentRobotConfig.value = config
@@ -262,6 +253,10 @@ async function disconnectMqtt(): Promise<void> {
     return
   }
   await mqttSessionController.disconnect('manual-disconnect')
+}
+
+async function retryRuleListener(): Promise<void> {
+  await mqttSessionController.retryRuleListener()
 }
 
 function handleConnectAndClose(): void {
@@ -312,51 +307,35 @@ watch(
   }
 )
 
-let mqttStatusCleanup: (() => void) | null = null
+let isUnmounted = false
 let mqttBrokerStatusCleanup: (() => void) | null = null
 
 onMounted(async () => {
   console.log('[Dashboard] 组件已挂载')
 
   await initializeHudTemplates()
-
-  if (window.api?.mqtt?.onStatus) {
-    mqttStatusCleanup = window.api.mqtt.onStatus(
-      (data: {
-        status: string
-        connected: boolean
-        reconnectAttempt?: number
-        clientId: string | null
-        revision: number
-      }) => {
-        console.log('[MQTT] 状态变化:', data.status)
-        mqttSessionController.reconcileStatus(data)
-      }
-    )
-  }
-
-  if (window.api?.mqtt?.getStatus) {
-    try {
-      const status = await window.api.mqtt.getStatus()
-      mqttSessionController.reconcileStatus(status)
-    } catch (error) {
-      console.warn('[Dashboard] 获取 MQTT 状态失败:', error)
-    }
-  }
+  if (isUnmounted) return
 
   if (window.api?.mqtt?.onLocalBrokerStatus) {
-    mqttBrokerStatusCleanup = window.api.mqtt.onLocalBrokerStatus(
+    const cleanup = window.api.mqtt.onLocalBrokerStatus(
       (data: { status: string; port: number }) => {
+        if (isUnmounted) return
         console.log('[Local Broker] 状态变化:', data)
         localBrokerStatus.value = data.status as 'stopped' | 'starting' | 'running' | 'error'
         localBrokerPort.value = data.port
       }
     )
+    if (isUnmounted) {
+      cleanup?.()
+      return
+    }
+    mqttBrokerStatusCleanup = cleanup
   }
 
   if (window.api?.mqtt?.getLocalBrokerStatus) {
     try {
       const brokerState = await window.api.mqtt.getLocalBrokerStatus()
+      if (isUnmounted) return
       localBrokerStatus.value = brokerState.status as 'stopped' | 'starting' | 'running' | 'error'
       localBrokerPort.value = brokerState.port
     } catch (error) {
@@ -368,7 +347,9 @@ onMounted(async () => {
 
   try {
     if (window.api?.getRobotConfig) {
-      robotConfig.value = await window.api.getRobotConfig()
+      const cfg = await window.api.getRobotConfig()
+      if (isUnmounted) return
+      robotConfig.value = cfg
       console.log('[Dashboard] 机器人配置加载成功:', robotConfig.value)
     }
   } catch (error) {
@@ -377,7 +358,9 @@ onMounted(async () => {
 
   try {
     if (window.api?.getRobotTypes) {
-      robotTypes.value = await window.api.getRobotTypes()
+      const types = await window.api.getRobotTypes()
+      if (isUnmounted) return
+      robotTypes.value = types
       if (robotTypes.value.length > 0) {
         selectedRobot.value = robotTypes.value[0]
         console.log('[Dashboard] 默认选择机器人:', selectedRobot.value)
@@ -388,6 +371,7 @@ onMounted(async () => {
   }
 
   const { benchmarkMode } = await cockpitVideo.initialize()
+  if (isUnmounted) return
   if (
     !benchmarkMode &&
     window.api?.mqtt &&
@@ -400,15 +384,10 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
-  stopSessionConnectionSub()
-  stopSessionInvalidateSub()
+  isUnmounted = true
   cockpitInput.dispose()
   console.log('[Dashboard] 组件卸载中...')
 
-  if (mqttStatusCleanup) {
-    mqttStatusCleanup()
-    mqttStatusCleanup = null
-  }
   if (mqttBrokerStatusCleanup) {
     mqttBrokerStatusCleanup()
     mqttBrokerStatusCleanup = null
@@ -473,6 +452,7 @@ onDeactivated(() => {
       @apply-and-connect="handleConnectAndClose"
       @connect-mqtt="connectMqtt()"
       @disconnect-mqtt="disconnectMqtt"
+      @retry-rule-listener="retryRuleListener"
       @video-connected="handleVideoConnected"
       @robot-change="handleRobotChange"
       @open-crosshair-settings="isCrosshairSettingsVisible = true"

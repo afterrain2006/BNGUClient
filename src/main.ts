@@ -4,47 +4,60 @@ import '@/assets/modals.css'
 
 import { createApp, watch } from 'vue'
 import App from '@/app/App.vue'
-import pinia from '@/state'
+import pinia, { useDashboardStore } from '@/state'
 import { addLog } from '@/state/ui/log'
-import { mqttSessionController } from '@/app/rm2026RuleLifecycle'
+import {
+  bindMqttSessionRuntime,
+  mqttSessionController
+} from '@/app/rm2026RuleLifecycle'
 import { mqttAdapter } from '@/communication/mqtt/mqttAdapter'
 import { useRobotStore } from '@/state/telemetry/robotStore'
 import { useMatchStore } from '@/state/telemetry/matchStore'
 import { useCustomDataStore } from '@/state/telemetry/customDataStore'
 import { useConnectionStore } from '@/state/telemetry/connectionStore'
-import type { UnlistenFn } from '@tauri-apps/api/event'
 
-let stopMqttStatus: UnlistenFn | undefined
-let mqttRuleDisposed = false
+let sessionRuntime: ReturnType<typeof bindMqttSessionRuntime> | null = null
+let mqttRuntimeDisposed = false
 
-const stopInvalidateSub = mqttSessionController.onInvalidateSessionData(() => {
-  useRobotStore(pinia).clearSession()
-  useMatchStore(pinia).reset()
-  useCustomDataStore(pinia).clear()
-  useConnectionStore(pinia).resetSession()
-})
-
-const stopTeamSub = mqttSessionController.onSessionTeamChange(team => {
-  useConnectionStore(pinia).perspectiveTeam = team
-})
-
-const stopConnSub = mqttSessionController.onConnectionStateChange(snapshot => {
-  const connectionStore = useConnectionStore(pinia)
-  connectionStore.connected = snapshot.connected
-  connectionStore.activeClientId = snapshot.connected ? snapshot.activeClientId : null
-  if (!snapshot.connected) {
-    connectionStore.perspectiveTeam = null
-  }
-})
+function ensureSessionRuntimeBound(): ReturnType<typeof bindMqttSessionRuntime> {
+  if (sessionRuntime) return sessionRuntime
+  sessionRuntime = bindMqttSessionRuntime({
+    controller: mqttSessionController,
+    onStatus: handler => mqttAdapter.onStatus(handler),
+    getStatus: () => mqttAdapter.getStatus(),
+    disposeControllerOnDispose: true,
+    stores: {
+      clearSessionData() {
+        useRobotStore(pinia).clearSession()
+        useMatchStore(pinia).reset()
+        useCustomDataStore(pinia).clear()
+        useConnectionStore(pinia).resetSession()
+        useDashboardStore(pinia).clearMqttMessages()
+      },
+      setPerspectiveTeam(team) {
+        useConnectionStore(pinia).perspectiveTeam = team
+      },
+      applyConnectionSnapshot(snapshot) {
+        const connectionStore = useConnectionStore(pinia)
+        const dashboardStore = useDashboardStore(pinia)
+        dashboardStore.mqttStatus = snapshot.status
+        connectionStore.connected = snapshot.connected
+        connectionStore.activeClientId = snapshot.connected ? snapshot.activeClientId : null
+        connectionStore.ruleListenerStatus = snapshot.ruleListenerStatus
+        connectionStore.ruleListenerError = snapshot.ruleListenerError
+        if (!snapshot.connected) {
+          connectionStore.perspectiveTeam = null
+        }
+      }
+    }
+  })
+  return sessionRuntime
+}
 
 import.meta.hot?.dispose(() => {
-  mqttRuleDisposed = true
-  stopMqttStatus?.()
-  stopMqttStatus = undefined
-  stopInvalidateSub()
-  stopTeamSub()
-  stopConnSub()
-  mqttSessionController.dispose()
+  mqttRuntimeDisposed = true
+  sessionRuntime?.dispose()
+  sessionRuntime = null
 })
 
 function observeRobotStateInDev(): void {
@@ -113,26 +126,13 @@ async function bootstrap(): Promise<void> {
 
   const app = createApp(App)
   app.use(pinia)
+  const runtime = !mqttRuntimeDisposed ? ensureSessionRuntimeBound() : null
   app.mount('#app')
   observeRobotStateInDev()
   console.log(`[startup] vue mounted in ${(performance.now() - startupAt).toFixed(1)}ms`)
 
-  try {
-    const unlisten = await mqttAdapter.onStatus(status => {
-      mqttSessionController.reconcileStatus(status)
-    })
-    if (mqttRuleDisposed) {
-      unlisten()
-    } else {
-      stopMqttStatus = unlisten
-      try {
-        mqttSessionController.reconcileStatus(await mqttAdapter.getStatus())
-      } catch (error) {
-        console.warn('[startup] MQTT status snapshot unavailable', error)
-      }
-    }
-  } catch (error) {
-    console.warn('[startup] Competition Rule MQTT status listener unavailable', error)
+  if (runtime) {
+    await runtime.ready
   }
 
   // Signal the Rust side to reveal the window now that the UI is mounted,

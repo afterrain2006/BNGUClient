@@ -43,6 +43,7 @@ const emit = defineEmits<{
   (e: 'apply-and-connect'): void
   (e: 'connect-mqtt'): void
   (e: 'disconnect-mqtt'): void
+  (e: 'retry-rule-listener'): void
   (e: 'video-connected', connected: boolean): void
   (e: 'robot-change', robotName: string): void
   (e: 'open-crosshair-settings'): void
@@ -92,6 +93,8 @@ const activeRule = computed(() => competitionRuleManager.activeRule.value)
 const activeOperatorPosition = computed(() => competitionRuleManager.activeOperatorPosition.value)
 const mqttRuleSwitchNotice = computed(() => mqttSessionController.state.switchNotice)
 const mqttLastError = computed(() => mqttSessionController.state.lastError)
+const mqttRuleListenerStatus = computed(() => mqttSessionController.state.ruleListenerStatus)
+const mqttRuleListenerError = computed(() => mqttSessionController.state.ruleListenerError)
 const mqttTeardownInProgress = computed(() => mqttSessionController.state.teardownInProgress)
 const mqttNeedsManualReconnect = computed(() => mqttSessionController.state.needsManualReconnect)
 
@@ -681,10 +684,10 @@ defineExpose({
                 </div>
               </div>
 
-              <!-- MQTT 连接状态 -->
+              <!-- MQTT 传输与规则监听状态（分离呈现） -->
               <div class="mqtt-status-section">
                 <div class="status-row-inline">
-                  <span class="status-label">连接状态:</span>
+                  <span class="status-label">MQTT 传输:</span>
                   <span
                     class="status-badge mqtt-status"
                     :class="{
@@ -707,6 +710,49 @@ defineExpose({
                     }}
                   </span>
                 </div>
+                <div class="status-row-inline status-row-secondary">
+                  <span class="status-label">规则监听:</span>
+                  <span
+                    class="status-badge mqtt-status"
+                    :class="{
+                      connected: mqttRuleListenerStatus === 'ready',
+                      connecting: mqttRuleListenerStatus === 'registering',
+                      disconnected: mqttRuleListenerStatus === 'idle',
+                      error: mqttRuleListenerStatus === 'error'
+                    }"
+                  >
+                    {{
+                      mqttRuleListenerStatus === 'ready'
+                        ? '已就绪'
+                        : mqttRuleListenerStatus === 'registering'
+                          ? '注册中...'
+                          : mqttRuleListenerStatus === 'error'
+                            ? '注册失败（未就绪）'
+                            : '未启动'
+                    }}
+                  </span>
+                  <button
+                    v-if="mqttStatus === 'connected' && mqttRuleListenerStatus === 'error'"
+                    type="button"
+                    class="inline-action-btn retry-listener-btn"
+                    :disabled="mqttTeardownInProgress"
+                    @click="emit('retry-rule-listener')"
+                  >
+                    重试规则监听
+                  </button>
+                </div>
+                <span
+                  v-if="mqttStatus === 'connected' && mqttRuleListenerStatus === 'error'"
+                  class="input-hint error"
+                >
+                  MQTT 传输已连接，但规则监听注册失败（{{ mqttRuleListenerError || '未知错误' }}），暂无法接收赛场状态数据。可点击「重试规则监听」或「断开」后重新连接。
+                </span>
+                <span
+                  v-else-if="mqttStatus === 'connected' && mqttRuleListenerStatus === 'registering'"
+                  class="input-hint warning"
+                >
+                  MQTT 传输已连接，正在注册规则监听…
+                </span>
                 <template v-if="mqttStatus === 'connected'">
                   <div class="mqtt-stats">
                     <div class="stat-item">
@@ -1541,6 +1587,15 @@ defineExpose({
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+.status-row-secondary {
+  margin-top: 8px;
+}
+
+.retry-listener-btn {
+  padding: 5px 12px;
+  font-size: 12px;
 }
 
 .status-row-inline .status-label {

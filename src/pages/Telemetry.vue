@@ -5,6 +5,7 @@ import { useRobotSelectionStore } from '@/state/ui/robotSelectionStore'
 import { useConnectionStore } from '@/state/telemetry/connectionStore'
 import { useMatchStore } from '@/state/telemetry/matchStore'
 import { competitionRuleManager } from '@/app/competitionRules'
+import { mqttSessionController } from '@/app/rm2026RuleLifecycle'
 import { getDataFreshness, useFreshnessClock } from '@/telemetry/useFreshnessClock'
 import type { ZoneControlState } from '@core/models/match/MatchState'
 import type { RobotModuleState } from '@core/models/robot/RobotState'
@@ -80,6 +81,16 @@ const chartPoints = computed(() => history.value.map((sample, index) => {
   const x = history.value.length <= 1 ? 0 : index / (history.value.length - 1) * 600
   return x + ',' + (110 - sample.value / chartMax.value * 100)
 }).join(' '))
+const ruleListenerLabel = computed(() => {
+  if (!connection.connected) return '未启动'
+  if (connection.ruleListenerStatus === 'ready') return '已就绪'
+  if (connection.ruleListenerStatus === 'registering') return '注册中...'
+  if (connection.ruleListenerStatus === 'error') return '注册失败（未就绪）'
+  return '未启动'
+})
+function retryRuleListener(): void {
+  void mqttSessionController.retryRuleListener()
+}
 function display(value: unknown) {
   if (typeof value === 'number') return Number(value.toFixed(2)).toString()
   return value === undefined || value === null ? '—' : String(value)
@@ -125,7 +136,15 @@ function exportSnapshot() {
         <dl class="connection-list">
           <div><dt>比赛规则</dt><dd>{{ activeRule.label }}</dd></div>
           <div><dt>当前操控位置</dt><dd>{{ activeOperatorPosition ? `${activeOperatorPosition.displayLabel} (ID ${activeOperatorPosition.clientId})` : '未选择操控位置' }}</dd></div>
-          <div><dt>MQTT</dt><dd :class="{ online: connection.connected }">{{ connection.connected ? '已连接' : '未连接' }}</dd></div>
+          <div><dt>MQTT 传输</dt><dd :class="{ online: connection.connected }">{{ connection.connected ? '已连接' : '未连接' }}</dd></div>
+          <div><dt>规则监听</dt><dd :class="{ online: connection.connected && connection.ruleListenerStatus === 'ready', degraded: connection.connected && connection.ruleListenerStatus === 'error' }">{{ ruleListenerLabel }}</dd></div>
+          <div v-if="connection.connected && connection.ruleListenerStatus === 'error'" class="listener-recovery-row">
+            <dt>监听恢复</dt>
+            <dd>
+              <span class="degraded">{{ connection.ruleListenerError || '规则监听注册失败' }}</span>
+              <button type="button" class="retry-btn" @click="retryRuleListener">重试规则监听</button>
+            </dd>
+          </div>
           <div><dt>连接机器人编号（Client ID）</dt><dd>{{ connection.activeClientId ?? '—' }}</dd></div>
           <div><dt>累计接收消息</dt><dd>{{ connection.messagesReceived }}</dd></div>
           <div><dt>最后一条消息</dt><dd>{{ connection.lastMessageTime ? new Date(connection.lastMessageTime).toLocaleTimeString() : '尚未收到' }}</dd></div>
@@ -169,6 +188,9 @@ dt { font-size: 11px; color: #8faab7; } dd { margin: 5px 0 0; font: 20px var(--f
 .connection-list dd { font-size: 14px; margin: 0; }
 .card-note { margin-top: 16px; }
 .online { color: #b4d9b2; }
+.degraded { color: #e2b86b; }
+.listener-recovery-row dd { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
+.retry-btn { padding: 4px 10px; font-size: 12px; }
 .telemetry-empty { display: grid; min-height: 130px; place-items: center; color: #7f9eac; font-size: 12px; text-align: center; }
 .history-chart { height: 140px; padding: 10px 4px; } .history-chart svg { width: 100%; height: 100%; overflow: visible; }
 .chart-grid { stroke: #38546066; fill: none; } .chart-line { stroke: #b1dfe5; stroke-width: 2; fill: none; vector-effect: non-scaling-stroke; }

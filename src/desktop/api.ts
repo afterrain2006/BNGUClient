@@ -12,6 +12,40 @@ type CommandResult = {
   [key: string]: unknown;
 };
 
+function createDeferredEventListener<T>(
+  eventName: string,
+  handler: (payload: T) => void
+): () => void {
+  let disposed = false;
+  let unlisten: (() => void) | null = null;
+
+  listen<T>(eventName, (event) => {
+    if (!disposed) {
+      handler(event.payload);
+    }
+  })
+    .then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    })
+    .catch((error) => {
+      console.warn(`[DesktopAPI] Failed to register listener for ${eventName}:`, error);
+    });
+
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    if (unlisten) {
+      const fn = unlisten;
+      unlisten = null;
+      fn();
+    }
+  };
+}
+
 function toCommandResult(result: unknown): CommandResult {
   if (typeof result === 'boolean') {
     return { success: result };
@@ -291,11 +325,8 @@ const api: any = {
     updateTemplateTitle: async (id: string, title: string) =>
       await invoke('hud_update_template_title', { id, title }),
     deleteTemplate: async (id: string) => await invoke('hud_delete_template', { id }),
-    onTemplateChanged: (cb: any) => {
-      let unlisten: any;
-      listen('hud-template-changed', (event) => cb(event.payload)).then(u => unlisten = u);
-      return () => unlisten?.();
-    }
+    onTemplateChanged: (cb: any) =>
+      createDeferredEventListener('hud-template-changed', (payload) => cb(payload))
   },
   
   dashboardConfig: {
@@ -412,16 +443,10 @@ const api: any = {
           }
         };
     },
-    onError: (cb: any) => {
-        let unlisten: any;
-        listen('udp-stream-error', (event) => cb(event.payload)).then(u => unlisten = u);
-        return () => unlisten?.();
-    },
-    onStats: (cb: any) => {
-        let unlisten: any;
-        listen('udp-stream-stats', (event) => cb(event.payload)).then(u => unlisten = u);
-        return () => unlisten?.();
-    }
+    onError: (cb: any) =>
+      createDeferredEventListener('udp-stream-error', (payload) => cb(payload)),
+    onStats: (cb: any) =>
+      createDeferredEventListener('udp-stream-stats', (payload) => cb(payload))
   },
   
   startSignalingServer: async () => {},
@@ -516,11 +541,10 @@ const api: any = {
     subscribe: async (topics: any) => await invoke('mqtt_subscribe', { topics }),
     unsubscribe: async (topics: any) => await invoke('mqtt_unsubscribe', { topics }),
     getStatus: async () => normalizeMqttStatusPayload(await invoke('mqtt_get_status')),
-    onStatus: (cb: any) => {
-        let unlisten: any;
-        listen('mqtt-status', (event) => cb(normalizeMqttStatusPayload(event.payload))).then(u => unlisten = u);
-        return () => unlisten?.();
-    },
+    onStatus: (cb: any) =>
+      createDeferredEventListener('mqtt-status', (payload) =>
+        cb(normalizeMqttStatusPayload(payload))
+      ),
     onRobotStatus: () => { return () => {}; },
     onRadarData: () => { return () => {}; },
     onHeartbeat: () => { return () => {}; },

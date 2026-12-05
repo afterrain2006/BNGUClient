@@ -51,7 +51,19 @@ const countdown = computed(() => {
   if (seconds === undefined) return '—:—'
   return `${Math.floor(seconds / 60).toString().padStart(2, '0')}:${Math.floor(seconds % 60).toString().padStart(2, '0')}`
 })
-const linkLabel = computed(() => !connection.connected ? '状态数据未连接' : !connection.lastMessageTime ? 'MQTT 已连接 · 等待消息' : now.value - connection.lastMessageTime > 3000 ? 'MQTT 已连接 · 消息已过期' : '正在接收状态数据')
+const linkLabel = computed(() =>
+  !connection.connected
+    ? '状态数据未连接'
+    : connection.ruleListenerStatus === 'error'
+      ? 'MQTT 已连接 · 规则监听失败'
+      : connection.ruleListenerStatus !== 'ready'
+        ? 'MQTT 已连接 · 规则监听初始化中'
+        : !connection.lastMessageTime
+          ? 'MQTT 已连接 · 等待消息'
+          : now.value - connection.lastMessageTime > 3000
+            ? 'MQTT 已连接 · 消息已过期'
+            : '正在接收状态数据'
+)
 const videoFresh = computed(() => dashboard.udpStreamStatus === 'connected' && dashboard.udpStats.lastFrameTime > 0 && now.value - dashboard.udpStats.lastFrameTime < 3000)
 const heatPercent = computed(() => {
   const heat = robot.value?.combat.currentHeat
@@ -78,7 +90,13 @@ const energyValue = computed(() =>
         操控：{{ activeOperatorPosition ? `${activeOperatorPosition.displayLabel} (ID ${activeOperatorPosition.clientId})` : '未选择操控位置' }}
         · 查看：{{ selection.selectedRobotName || '尚未选择显示机器人' }}
       </small>
-      <span class="cockpit-link" :class="{ online: connection.connected }"><i />{{ linkLabel }}</span>
+      <span
+        class="cockpit-link"
+        :class="{
+          online: connection.connected && connection.ruleListenerStatus === 'ready',
+          degraded: connection.connected && connection.ruleListenerStatus !== 'ready'
+        }"
+      ><i />{{ linkLabel }}</span>
     </header>
     <section class="cockpit-match" aria-label="比赛状态">
       <div class="match-score-row">
@@ -123,6 +141,7 @@ const energyValue = computed(() =>
 .cockpit-link { display: flex; align-items: center; gap: 7px; width: fit-content; padding: 4px 8px; border-left: 2px solid #7c939d; background: #0b1821b8; font-size: 10px; color: #93a9b3; }
 .cockpit-link i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
 .cockpit-link.online { border-color: #b0d6b3; color: #badbbd; }
+.cockpit-link.degraded { border-color: #e2b86b; color: #f3cf88; }
 .cockpit-match { position: absolute; top: 24px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; min-width: 340px; padding: 8px 24px; border-top: 1px solid #92bac75c; background: linear-gradient(90deg, transparent, #0b1922c9 15%, #0b1922c9 85%, transparent); }
 .match-score-row { display: flex; align-items: center; justify-content: center; gap: 24px; }
 .match-center { display: flex; flex-direction: column; align-items: center; }

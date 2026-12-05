@@ -23,6 +23,23 @@ export type MqttUiStatus =
   | 'connected'
   | 'error'
 
+export type RuleListenerStatus = 'idle' | 'registering' | 'ready' | 'error'
+
+export interface RuleListenerStateSnapshot {
+  status: RuleListenerStatus
+  error: string
+}
+
+export interface MqttConnectionStateSnapshot {
+  status: MqttUiStatus
+  connected: boolean
+  activeClientId: string | null
+  reconnectAttempt: number
+  ruleListenerStatus: RuleListenerStatus
+  ruleListenerError: string
+  sessionReady: boolean
+}
+
 export interface AuthorizedSessionContext {
   attemptId: number
   sessionEpoch: number
@@ -46,9 +63,12 @@ export function createRm2026RuleLifecycle(
   isStatusAuthorized?: (
     status: MqttStatus,
     ruleDescriptor: RuleLifecycleDescriptor
-  ) => { authorized: boolean; sessionKey?: string }
+  ) => { authorized: boolean; sessionKey?: string },
+  onListenerStateChange: (snapshot: RuleListenerStateSnapshot) => void = () => {}
 ): {
   reconcile: (status: MqttStatus) => void
+  retry: () => Promise<boolean>
+  getListenerState: () => RuleListenerStateSnapshot
   stopSession: () => void
   dispose: () => void
 } {
@@ -59,16 +79,87 @@ export function createRm2026RuleLifecycle(
   let desiredRuleId: string | null = null
   let desiredSessionKey: string | null = null
   let lastStatusRevision = -1
+  let lastAuthorizedStatus: MqttStatus | null = null
+  let listenerStatus: RuleListenerStatus = 'idle'
+  let listenerError = ''
 
-  function stopCurrentRule(): void {
+  function emitListenerState(status: RuleListenerStatus, error = ''): void {
+    if (listenerStatus === status && listenerError === error) return
+    listenerStatus = status
+    listenerError = error
+    onListenerStateChange({ status, error })
+  }
+
+  function stopCurrentRule(options: { preserveLastStatus?: boolean } = {}): void {
     generation += 1
     stopRule?.()
     stopRule = undefined
     desiredClientId = null
     desiredRuleId = null
     desiredSessionKey = null
+    if (!options.preserveLastStatus) {
+      lastAuthorizedStatus = null
+    }
+    emitListenerState('idle', '')
     onSessionTeamChange(null)
     invalidateSessionData()
+  }
+
+  function startRuleForStatus(
+    status: MqttStatus,
+    ruleDescriptor: RuleLifecycleDescriptor,
+    nextSessionKey: string,
+    clientId: string
+  ): Promise<boolean> {
+    const logTag = `[${ruleDescriptor.id.toUpperCase()}]`
+    stopCurrentRule({ preserveLastStatus: true })
+    const identity = ruleDescriptor.parseIdentity(clientId)
+    if (identity === null) {
+      const errorMsg = `${logTag} active MQTT clientId "${clientId}" is not a supported robot ID for ${ruleDescriptor.label}; Rule not started`
+      console.error(errorMsg)
+      emitListenerState('error', `当前连接编号 "${clientId}" 不符合 ${ruleDescriptor.label} 规则要求，规则监听未启动`)
+      return Promise.resolve(false)
+    }
+
+    desiredClientId = clientId
+    desiredRuleId = ruleDescriptor.id
+    desiredSessionKey = nextSessionKey
+    lastAuthorizedStatus = status
+    onSessionTeamChange(identity.team)
+    emitListenerState('registering', '')
+    const currentGeneration = generation
+    const rule = ruleDescriptor.createRule({ selfRobotId: identity.robotId })
+    return startRule({
+      handle(message) {
+        return !disposed && currentGeneration === generation ? rule.handle(message) : []
+      },
+      reset() {
+        rule.reset()
+      }
+    }, getMqttConnectionStamp(status)).then(unlisten => {
+      if (disposed || currentGeneration !== generation) {
+        unlisten()
+        return false
+      }
+      stopRule = unlisten
+      emitListenerState('ready', '')
+      console.log(`[startup] ${ruleDescriptor.label} Rule started for active clientId ${clientId}`)
+      return true
+    }).catch(error => {
+      if (currentGeneration !== generation || disposed) return false
+      desiredClientId = null
+      desiredRuleId = null
+      desiredSessionKey = null
+      const errorMsg =
+        error instanceof Error && error.message
+          ? error.message
+          : typeof error === 'string' && error.trim().length > 0
+            ? error.trim()
+            : '规则监听注册失败'
+      emitListenerState('error', errorMsg)
+      console.warn(`[startup] ${ruleDescriptor.label} Rule listener unavailable: ${errorMsg}`)
+      return false
+    })
   }
 
   function reconcile(status: MqttStatus): void {
@@ -109,49 +200,43 @@ export function createRm2026RuleLifecycle(
     if (
       clientId === desiredClientId &&
       ruleDescriptor.id === desiredRuleId &&
-      nextSessionKey === desiredSessionKey
+      nextSessionKey === desiredSessionKey &&
+      (listenerStatus === 'ready' || listenerStatus === 'registering')
     ) {
+      lastAuthorizedStatus = status
       return
     }
 
-    stopCurrentRule()
-    const identity = ruleDescriptor.parseIdentity(clientId)
-    if (identity === null) {
-      console.error(`${logTag} active MQTT clientId "${clientId}" is not a supported robot ID for ${ruleDescriptor.label}; Rule not started`)
-      return
-    }
+    void startRuleForStatus(status, ruleDescriptor, nextSessionKey, clientId)
+  }
 
-    desiredClientId = clientId
-    desiredRuleId = ruleDescriptor.id
-    desiredSessionKey = nextSessionKey
-    onSessionTeamChange(identity.team)
-    const currentGeneration = generation
-    const rule = ruleDescriptor.createRule({ selfRobotId: identity.robotId })
-    void startRule({
-      handle(message) {
-        return !disposed && currentGeneration === generation ? rule.handle(message) : []
-      },
-      reset() {
-        rule.reset()
+  function retry(): Promise<boolean> {
+    const status = lastAuthorizedStatus
+    if (disposed || !status || !status.connected || !status.clientId) {
+      return Promise.resolve(false)
+    }
+    const clientId = status.clientId
+    const ruleDescriptor = getRuleDescriptor()
+    let nextSessionKey = `${ruleDescriptor.id}:${clientId}`
+    if (isStatusAuthorized) {
+      const check = isStatusAuthorized(status, ruleDescriptor)
+      if (!check.authorized) {
+        stopCurrentRule()
+        return Promise.resolve(false)
       }
-    }, getMqttConnectionStamp(status)).then(unlisten => {
-      if (disposed || currentGeneration !== generation) {
-        unlisten()
-        return
+      if (check.sessionKey) {
+        nextSessionKey = check.sessionKey
       }
-      stopRule = unlisten
-      console.log(`[startup] ${ruleDescriptor.label} Rule started for active clientId ${clientId}`)
-    }).catch(error => {
-      if (currentGeneration !== generation || disposed) return
-      desiredClientId = null
-      desiredRuleId = null
-      desiredSessionKey = null
-      console.warn(`[startup] ${ruleDescriptor.label} Rule listener unavailable`, error)
-    })
+    }
+    return startRuleForStatus(status, ruleDescriptor, nextSessionKey, clientId)
   }
 
   return {
     reconcile,
+    retry,
+    getListenerState() {
+      return { status: listenerStatus, error: listenerError }
+    },
     stopSession() {
       if (disposed) return
       stopCurrentRule()
@@ -192,12 +277,7 @@ export interface MqttSessionControllerOptions {
   startRule?: (rule: MqttRule, connection: MqttConnectionStamp | null) => Promise<UnlistenFn>
   invalidateSessionData?: () => void
   onSessionTeamChange?: (team: Team | null) => void
-  onConnectionStateChange?: (snapshot: {
-    status: MqttUiStatus
-    connected: boolean
-    activeClientId: string | null
-    reconnectAttempt: number
-  }) => void
+  onConnectionStateChange?: (snapshot: MqttConnectionStateSnapshot) => void
 }
 
 function getDefaultTransport(): MqttTransportLike {
@@ -234,12 +314,7 @@ export function createMqttSessionController(options: MqttSessionControllerOption
   const invalidateCallbacks = new Set<() => void>()
   const teamChangeCallbacks = new Set<(team: Team | null) => void>()
   const connectionStateCallbacks = new Set<
-    (snapshot: {
-      status: MqttUiStatus
-      connected: boolean
-      activeClientId: string | null
-      reconnectAttempt: number
-    }) => void
+    (snapshot: MqttConnectionStateSnapshot) => void
   >()
   const releaseControlCallbacks = new Set<() => void>()
 
@@ -252,6 +327,9 @@ export function createMqttSessionController(options: MqttSessionControllerOption
     connected: boolean
     activeClientId: string | null
     reconnectAttempt: number
+    ruleListenerStatus: RuleListenerStatus
+    ruleListenerError: string
+    sessionReady: boolean
     connectionStamp: MqttConnectionStamp | null
     teardownInProgress: boolean
     needsManualReconnect: boolean
@@ -263,6 +341,9 @@ export function createMqttSessionController(options: MqttSessionControllerOption
     connected: false,
     activeClientId: null,
     reconnectAttempt: 0,
+    ruleListenerStatus: 'idle',
+    ruleListenerError: '',
+    sessionReady: false,
     connectionStamp: null,
     teardownInProgress: false,
     needsManualReconnect: false,
@@ -284,11 +365,15 @@ export function createMqttSessionController(options: MqttSessionControllerOption
   let authorizedSession: AuthorizedSessionContext | null = null
 
   function emitConnectionState(): void {
-    const snapshot = {
+    state.sessionReady = state.connected && state.ruleListenerStatus === 'ready'
+    const snapshot: MqttConnectionStateSnapshot = {
       status: state.status,
       connected: state.connected,
       activeClientId: state.activeClientId,
-      reconnectAttempt: state.reconnectAttempt
+      reconnectAttempt: state.reconnectAttempt,
+      ruleListenerStatus: state.ruleListenerStatus,
+      ruleListenerError: state.ruleListenerError,
+      sessionReady: state.sessionReady
     }
     for (const cb of connectionStateCallbacks) {
       cb(snapshot)
@@ -307,6 +392,10 @@ export function createMqttSessionController(options: MqttSessionControllerOption
     state.connected = connected
     state.activeClientId = activeClientId
     state.reconnectAttempt = reconnectAttempt
+    if (!connected) {
+      state.ruleListenerStatus = 'idle'
+      state.ruleListenerError = ''
+    }
     emitConnectionState()
   }
 
@@ -366,6 +455,11 @@ export function createMqttSessionController(options: MqttSessionControllerOption
         authorized: true,
         sessionKey: `${auth.attemptId}:${auth.sessionEpoch}:${auth.ruleId}:${auth.roleKey}:${auth.clientId}`
       }
+    },
+    listenerSnapshot => {
+      state.ruleListenerStatus = listenerSnapshot.status
+      state.ruleListenerError = listenerSnapshot.error
+      emitConnectionState()
     }
   )
 
@@ -527,8 +621,13 @@ export function createMqttSessionController(options: MqttSessionControllerOption
     if (rawStatus.status === 'connected' && rawStatus.connected) {
       state.needsManualReconnect = false
       state.switchNotice = ''
+      state.connectionStamp = getMqttConnectionStamp(rawStatus)
+      state.status = 'connected'
+      state.connected = true
+      state.activeClientId = auth.clientId
+      state.reconnectAttempt = 0
       lifecycle.reconcile(rawStatus)
-      applyConnectionState('connected', true, auth.clientId, 0, getMqttConnectionStamp(rawStatus))
+      emitConnectionState()
       return
     }
 
@@ -770,12 +869,25 @@ export function createMqttSessionController(options: MqttSessionControllerOption
     return true
   }
 
+  async function retryRuleListener(): Promise<boolean> {
+    if (
+      disposed ||
+      state.teardownInProgress ||
+      !state.connected ||
+      !isSessionContextCurrentlyValid(authorizedSession)
+    ) {
+      return false
+    }
+    return await lifecycle.retry()
+  }
+
   return {
     state,
     lifecycle,
     connect,
     disconnect,
     reconcileStatus,
+    retryRuleListener,
     markEndpointChanged,
     armControl,
     releaseControl,
@@ -789,12 +901,7 @@ export function createMqttSessionController(options: MqttSessionControllerOption
       return () => teamChangeCallbacks.delete(cb)
     },
     onConnectionStateChange(
-      cb: (snapshot: {
-        status: MqttUiStatus
-        connected: boolean
-        activeClientId: string | null
-        reconnectAttempt: number
-      }) => void
+      cb: (snapshot: MqttConnectionStateSnapshot) => void
     ) {
       connectionStateCallbacks.add(cb)
       return () => connectionStateCallbacks.delete(cb)
@@ -809,6 +916,95 @@ export function createMqttSessionController(options: MqttSessionControllerOption
       stopRuleSwitchSubscription()
       releaseControl()
       lifecycle.dispose()
+    }
+  }
+}
+
+export interface MqttSessionRuntimeStores {
+  clearSessionData: () => void
+  setPerspectiveTeam: (team: Team | null) => void
+  applyConnectionSnapshot: (snapshot: MqttConnectionStateSnapshot) => void
+}
+
+export interface MqttSessionRuntimeOptions {
+  controller?: ReturnType<typeof createMqttSessionController>
+  onStatus: (handler: (status: MqttStatus) => void) => Promise<UnlistenFn> | UnlistenFn
+  getStatus: () => Promise<MqttStatus>
+  stores: MqttSessionRuntimeStores
+  disposeControllerOnDispose?: boolean
+}
+
+export function bindMqttSessionRuntime(options: MqttSessionRuntimeOptions): {
+  ready: Promise<void>
+  dispose: () => void
+} {
+  const controller = options.controller ?? mqttSessionController
+  let disposed = false
+  let stopBackendStatus: UnlistenFn | undefined
+
+  const stopInvalidateSub = controller.onInvalidateSessionData(() => {
+    if (disposed) return
+    options.stores.clearSessionData()
+  })
+
+  const stopTeamSub = controller.onSessionTeamChange(team => {
+    if (disposed) return
+    options.stores.setPerspectiveTeam(team)
+  })
+
+  const stopConnSub = controller.onConnectionStateChange(snapshot => {
+    if (disposed) return
+    options.stores.applyConnectionSnapshot(snapshot)
+  })
+
+  options.stores.applyConnectionSnapshot({
+    status: controller.state.status,
+    connected: controller.state.connected,
+    activeClientId: controller.state.activeClientId,
+    reconnectAttempt: controller.state.reconnectAttempt,
+    ruleListenerStatus: controller.state.ruleListenerStatus,
+    ruleListenerError: controller.state.ruleListenerError,
+    sessionReady: controller.state.connected && controller.state.ruleListenerStatus === 'ready'
+  })
+
+  const ready = (async () => {
+    try {
+      const unlisten = await options.onStatus(status => {
+        if (!disposed) {
+          controller.reconcileStatus(status)
+        }
+      })
+      if (disposed) {
+        unlisten()
+        return
+      }
+      stopBackendStatus = unlisten
+      try {
+        const snapshot = await options.getStatus()
+        if (!disposed) {
+          controller.reconcileStatus(snapshot)
+        }
+      } catch (error) {
+        console.warn('[startup] MQTT status snapshot unavailable', error)
+      }
+    } catch (error) {
+      console.warn('[startup] Competition Rule MQTT status listener unavailable', error)
+    }
+  })()
+
+  return {
+    ready,
+    dispose() {
+      if (disposed) return
+      disposed = true
+      stopBackendStatus?.()
+      stopBackendStatus = undefined
+      stopInvalidateSub()
+      stopTeamSub()
+      stopConnSub()
+      if (options.disposeControllerOnDispose) {
+        controller.dispose()
+      }
     }
   }
 }
