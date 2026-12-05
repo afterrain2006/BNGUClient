@@ -504,6 +504,9 @@ onMounted(async () => {
   const mountEpoch = setupConfigStore.configEpoch.value
   console.log('[Dashboard] 组件已挂载')
 
+  // 每次启动默认打开连接向导并恢复此前保存的配置（基准测试模式下会在初始化后自动关闭）
+  isSettingsVisible.value = true
+
   await initializeHudTemplates()
   if (isUnmounted) return
 
@@ -565,24 +568,30 @@ onMounted(async () => {
     console.warn('[Dashboard] 无法加载机器人类型:', error)
   }
 
-  const { benchmarkMode } = await cockpitVideo.initialize()
+  let benchmarkMode = false
+  try {
+    const videoInit = await cockpitVideo.initialize()
+    benchmarkMode = videoInit.benchmarkMode
+  } catch (error) {
+    console.warn('[Dashboard] 视频初始化失败，仍保持连接向导可用:', error)
+  }
   if (isUnmounted) return
 
-  if (!benchmarkMode) {
-    // 每次启动默认打开连接向导并恢复此前保存的配置
-    isSettingsVisible.value = true
+  if (benchmarkMode) {
+    isSettingsVisible.value = false
+    return
+  }
 
-    // 仅对此前已确认且仍合法的配置保留一次启动 MQTT 自动连接尝试
-    if (
-      setupConfigStore.isConfigEpochCurrent(mountEpoch) &&
-      setupConfigStore.shouldAutoConnectMqttOnStartup.value &&
-      window.api?.mqtt &&
-      !mqttAutoConnectAttempted &&
-      mqttStatus.value !== 'connected'
-    ) {
-      mqttAutoConnectAttempted = true
-      void connectMqtt({ auto: true })
-    }
+  // 仅对此前已确认且仍合法的配置保留一次启动 MQTT 自动连接尝试
+  if (
+    setupConfigStore.isConfigEpochCurrent(mountEpoch) &&
+    setupConfigStore.shouldAutoConnectMqttOnStartup.value &&
+    window.api?.mqtt &&
+    !mqttAutoConnectAttempted &&
+    mqttStatus.value !== 'connected'
+  ) {
+    mqttAutoConnectAttempted = true
+    void connectMqtt({ auto: true })
   }
 })
 

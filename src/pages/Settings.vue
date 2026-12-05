@@ -690,10 +690,13 @@ function handleVideoSourceChange(source: 'camera' | 'file' | 'udp'): void {
 }
 
 function handleCameraChange(cameraId: string): void {
+  if (setup.draft.common.udp.videoSource !== 'camera') return
+  if (setup.draft.common.udp.selectedCameraId === cameraId) return
   setup.updateUdpDraft({ selectedCameraId: cameraId })
 }
 
 function handleVideoFileChange(path: string): void {
+  if (setup.draft.common.udp.videoFilePath === path) return
   setup.updateUdpDraft({ videoFilePath: path })
 }
 
@@ -709,14 +712,25 @@ function handleUdpConfigPartial(partial: {
     partial.codec === 'auto' || partial.codec === 'mjpeg' || partial.codec === 'h265'
       ? partial.codec
       : undefined
-  setup.updateUdpDraft({
-    ...(partial.host !== undefined ? { host: partial.host } : {}),
-    ...(partial.sourceHost !== undefined ? { sourceHost: partial.sourceHost } : {}),
-    ...(partial.port !== undefined ? { port: partial.port } : {}),
-    ...(partial.bufferSize !== undefined ? { bufferSize: partial.bufferSize } : {}),
-    ...(codec !== undefined ? { codec } : {}),
-    ...(partial.renderer !== undefined ? { renderer: partial.renderer } : {})
-  })
+  const current = setup.draft.common.udp
+  const next: Partial<typeof current> = {}
+  if (partial.host !== undefined && partial.host !== current.host) next.host = partial.host
+  if (partial.sourceHost !== undefined && partial.sourceHost !== current.sourceHost) {
+    next.sourceHost = partial.sourceHost
+  }
+  if (partial.port !== undefined && Number(partial.port) !== Number(current.port)) {
+    next.port = partial.port
+  }
+  if (partial.bufferSize !== undefined && partial.bufferSize !== current.bufferSize) {
+    next.bufferSize = partial.bufferSize
+  }
+  if (codec !== undefined && codec !== current.codec) next.codec = codec
+  if (partial.renderer !== undefined && partial.renderer !== current.renderer) {
+    next.renderer = partial.renderer
+  }
+  if (Object.keys(next).length > 0) {
+    setup.updateUdpDraft(next)
+  }
 }
 
 function handleUdpHostInput(event: Event): void {
@@ -755,6 +769,7 @@ function handleStartUdpTest(): void {
 }
 
 function handleRobotViewChange(robotName: string): void {
+  if (!robotName || robotName === setup.activeRuleDraft.value.viewRobotName) return
   if (bridge) {
     bridge.handleRobotChange(robotName)
   } else {
@@ -799,7 +814,9 @@ watch(
   isF11Enabled,
   (val) => {
     console.log('[Settings] F11 快捷键状态变更:', val)
-    setup.updateDisplayDraft({ f11Enabled: val })
+    if (setup.draft.common.display.f11Enabled !== val) {
+      setup.updateDisplayDraft({ f11Enabled: val })
+    }
     try {
       localStorage.setItem(F11_STORAGE_KEY, val ? '1' : '0')
     } catch {
