@@ -64,6 +64,8 @@ function isValidIpv6(value: string): boolean {
   }
 
   if (doubleColonParts.length === 2) {
+    // An embedded IPv4 address must terminate the whole address.
+    if (doubleColonParts[0].includes('.')) return false
     const leftCount = validateGroups(doubleColonParts[0])
     const rightCount = validateGroups(doubleColonParts[1])
     if (leftCount === null || rightCount === null) return false

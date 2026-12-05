@@ -136,6 +136,7 @@ test('resolveMqttEndpoint preserves valid defaults and call conventions', () => 
     brokerUrl: 'mqtt://[::1]:3333'
   })
   assert.equal(formatMqttBrokerUrl('::1', 3333), 'mqtt://[::1]:3333')
+  assert.equal(parseMqttBrokerUrl('mqtt://[::ffff:192.0.2.1]:3333').host, '::ffff:192.0.2.1')
 })
 
 test('resolveMqttEndpoint rejects unsupported schemes, malformed hosts, and invalid ports without falling back to localhost', () => {
@@ -159,6 +160,8 @@ test('resolveMqttEndpoint rejects unsupported schemes, malformed hosts, and inva
     { brokerUrl: 'mqtt://192.168.1.10:3333/path' },
     { brokerUrl: 'mqtt://user:pass@192.168.1.10:3333' },
     { brokerUrl: 'mqtt://bad host:3333' },
+    { brokerUrl: 'mqtt://[192.0.2.1::]:3333' },
+    { brokerUrl: 'mqtt://[192.0.2.1::1]:3333' },
     { brokerUrl: 'mqtt://127.0.0.1:3333', port: 0 },
     { brokerUrl: 'mqtt://127.0.0.1:3333', port: 70000 },
     { host: '' },
