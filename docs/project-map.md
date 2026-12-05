@@ -8,30 +8,32 @@
 
 ```text
 BNGUClient/
-├─ rules/                         具体赛事/队伍协议
-│  └─ rm2026/
-│     ├─ index.ts                 客户端从这里使用 RM2026 的功能
-│     ├─ defaults.ts              默认 MQTT 连接与订阅主题
-│     ├─ decoder.ts               protobuf 解码
-│     ├─ adapter.ts               把协议里的字段变成机器人状态
-│     ├─ telemetry.ts             把比赛等报告变成程序里的数据
-│     ├─ control.ts               键鼠输入编码规则
-│     ├─ commands.ts              普通命令编码
-│     ├─ types.ts                 协议内部字段类型
-│     ├─ proto/messages.proto     唯一协议源文件
-│     └─ generated/mqtt-proto.json 生成文件，不手改
+├─ rules/                         具体赛事/队伍协议与声明式配置
+│  ├─ rm2026/
+│  │  ├─ index.ts                 客户端从这里使用 RM2026 的功能与配置声明
+│  │  ├─ configSchema.ts          RM2026 声明式配置 Schema
+│  │  ├─ defaults.ts              默认 MQTT 连接与订阅主题
+│  │  ├─ decoder.ts               protobuf 解码
+│  │  ├─ adapter.ts               把协议里的字段变成机器人状态
+│  │  ├─ telemetry.ts             把比赛等报告变成程序里的数据
+│  │  ├─ control.ts               键鼠输入编码规则
+│  │  ├─ commands.ts              普通命令编码
+│  │  ├─ types.ts                 协议内部字段类型
+│  │  ├─ proto/messages.proto     唯一协议源文件
+│  │  └─ generated/mqtt-proto.json 生成文件，不手改
+│  └─ rm2027/                     RM2027 赛季协议与声明式配置（结构同上）
 ├─ core/                          大家共用的定义，不包含某年比赛的特殊规则
 │  ├─ models/robot/               机器人状态与效果
 │  ├─ models/match/               比赛状态
 │  ├─ contracts/                  消息和按键等数据应该长什么样
-│  └─ rules/types.ts              每套规则要提供哪些方法
+│  └─ rules/                      规则接口与声明式配置 Schema 引擎（types.ts / configSchema.ts / identitySchema.ts）
 ├─ src/                           客户端 TypeScript / Vue 源码
 │  ├─ main.ts                     启动入口
 │  ├─ env.d.ts                    全局类型
-│  ├─ app/                        主菜单、选择规则、管理每次连接
-│  ├─ pages/                      四个完整页面
-│  ├─ ui/                         页面内的组件，按用途分类
-│  ├─ communication/              MQTT、自定义字节输入和控制发送
+│  ├─ app/                        主菜单、选择规则、版本化配置存储、管理每次连接
+│  ├─ pages/                      四个完整页面（Cockpit / Telemetry / CustomData / Settings）
+│  ├─ ui/                         页面内的组件（含 setup/ 连接向导与声明式渲染器）
+│  ├─ communication/              MQTT、UDP 快照校验、自定义字节输入和控制发送
 │  ├─ state/                      唯一的客户端状态目录
 │  │  ├─ telemetry/               机器人、比赛、连接和自定义数据
 │  │  └─ ui/                      显示对象选择、HUD 偏好、消息和日志
@@ -56,10 +58,13 @@ BNGUClient/
 | 要做的事 | 首先查看 |
 | --- | --- |
 | 菜单、快捷跳转、HUD 呈现方式 | `src/app/App.vue` |
-| 操作视野、图传展示及现有设置弹窗 | `src/pages/Cockpit.vue` |
+| 操作视野、图传展示及向导宿主 | `src/pages/Cockpit.vue` |
+| 连接配置向导、声明式规则表单渲染、设置桥接 | `src/ui/setup/` |
+| 版本化配置存储、旧配置迁移、草稿/已保存/确认状态 | `src/app/setupConfigStore.ts` |
+| UDP 快照校验与运行阶段推导 | `src/communication/udp/udpEndpoint.ts` |
 | 机器人状态页面和快照导出 | `src/pages/Telemetry.vue` |
 | 自定义数据页面 | `src/pages/CustomData.vue` |
-| 全屏快捷键、调试开关、退出 | `src/pages/Settings.vue` |
+| 独立自定义设置（HUD、准星、显示、快捷键、规则可选项、高级网络解码、调试与退出） | `src/pages/Settings.vue` |
 | 紧凑 HUD、机器人状态显示 | `src/ui/cockpit/` |
 | 鼠标键盘采集、购买菜单、普通命令面板 | `src/ui/control/` |
 | HUD 编辑、拖拽、绘图 | `src/ui/hud/` |
