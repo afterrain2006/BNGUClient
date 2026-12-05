@@ -3,6 +3,7 @@ import { adaptRm2027Message, isValidRobotId } from '@rules/rm2027/adapter'
 import { decodeRm2027Message } from '@rules/rm2027/decoder'
 import type { Rm2027RobotStaticStatus } from '@rules/rm2027/types'
 import type { Team } from '@core/models/match/MatchState'
+import { createRm2027ConfigSchema } from '@rules/rm2027/configSchema'
 export { DEFAULT_MQTT_CONFIG } from './defaults'
 export {
   encodeRm2027Command,
@@ -104,6 +105,14 @@ export function parseRm2027Identity(clientId: string): { robotId: number; team: 
   const robotId = parseRm2027ClientId(clientId)
   return robotId === null ? null : { robotId, team: robotId < 100 ? 'red' : 'blue' }
 }
+
+export const RM2027_CONFIG_SCHEMA = createRm2027ConfigSchema({
+  ruleId: RULE_ID,
+  ruleLabel: RULE_LABEL,
+  operatorRoleSlots: RM2027_OPERATOR_ROLE_SLOTS,
+  viewableRobots: RM2027_VIEWABLE_ROBOTS,
+  parseClientId: parseRm2027ClientId
+})
 
 // One Rule instance is bound to one established MQTT connection identity.
 export function createRm2027Rule(options: Rm2027RuleOptions): MqttRule {

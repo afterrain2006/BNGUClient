@@ -1,8 +1,10 @@
 import { computed, reactive } from 'vue'
 import type { Team } from '@core/models/match/MatchState'
 import type { MqttControlRule, MqttRule } from '@core/rules/types'
+import type { RuleConfigSchema } from '@core/rules/configSchema'
 import {
   DEFAULT_MQTT_CONFIG as RM2026_DEFAULT_MQTT_CONFIG,
+  RM2026_CONFIG_SCHEMA,
   RM2026_OPERATOR_ROLE_SLOTS,
   RM2026_VIEWABLE_ROBOTS,
   RULE_ID as RM2026_RULE_ID,
@@ -16,6 +18,7 @@ import {
 } from '@rules/rm2026'
 import {
   DEFAULT_MQTT_CONFIG as RM2027_DEFAULT_MQTT_CONFIG,
+  RM2027_CONFIG_SCHEMA,
   RM2027_OPERATOR_ROLE_SLOTS,
   RM2027_VIEWABLE_ROBOTS,
   RULE_ID as RM2027_RULE_ID,
@@ -28,7 +31,8 @@ import {
   parseRm2027Identity
 } from '@rules/rm2027'
 
-export type CompetitionRuleId = typeof RM2026_RULE_ID | typeof RM2027_RULE_ID
+export type BuiltInCompetitionRuleId = typeof RM2026_RULE_ID | typeof RM2027_RULE_ID
+export type CompetitionRuleId = BuiltInCompetitionRuleId | (string & {})
 
 export const DEFAULT_COMPETITION_RULE_ID: CompetitionRuleId = 'rm2027'
 export const COMPETITION_RULE_STORAGE_KEY = 'bnguclient.competitionRule.v1'
@@ -67,6 +71,7 @@ export interface OperatorPositionRecord {
 export interface CompetitionRuleDescriptor {
   id: CompetitionRuleId
   label: string
+  configSchema: RuleConfigSchema
   defaultMqttConfig: {
     brokerUrl: string
     port: number
@@ -85,10 +90,11 @@ export interface CompetitionRuleDescriptor {
   isCommandEnabled: (messageType: string) => boolean
 }
 
-export const COMPETITION_RULES: Record<CompetitionRuleId, CompetitionRuleDescriptor> = {
+export const BUILTIN_COMPETITION_RULES: Record<BuiltInCompetitionRuleId, CompetitionRuleDescriptor> = {
   rm2027: {
     id: RM2027_RULE_ID,
     label: RM2027_RULE_LABEL,
+    configSchema: RM2027_CONFIG_SCHEMA,
     defaultMqttConfig: RM2027_DEFAULT_MQTT_CONFIG,
     operatorRoleSlots: RM2027_OPERATOR_ROLE_SLOTS,
     viewableRobots: RM2027_VIEWABLE_ROBOTS,
@@ -102,6 +108,7 @@ export const COMPETITION_RULES: Record<CompetitionRuleId, CompetitionRuleDescrip
   rm2026: {
     id: RM2026_RULE_ID,
     label: RM2026_RULE_LABEL,
+    configSchema: RM2026_CONFIG_SCHEMA,
     defaultMqttConfig: RM2026_DEFAULT_MQTT_CONFIG,
     operatorRoleSlots: RM2026_OPERATOR_ROLE_SLOTS,
     viewableRobots: RM2026_VIEWABLE_ROBOTS,
@@ -114,13 +121,27 @@ export const COMPETITION_RULES: Record<CompetitionRuleId, CompetitionRuleDescrip
   }
 }
 
+export const COMPETITION_RULES: Record<string, CompetitionRuleDescriptor> = reactive({
+  rm2027: BUILTIN_COMPETITION_RULES.rm2027,
+  rm2026: BUILTIN_COMPETITION_RULES.rm2026
+})
+
 export const COMPETITION_RULE_LIST: readonly CompetitionRuleDescriptor[] = [
-  COMPETITION_RULES.rm2027,
-  COMPETITION_RULES.rm2026
+  BUILTIN_COMPETITION_RULES.rm2027,
+  BUILTIN_COMPETITION_RULES.rm2026
 ]
 
-export function isValidCompetitionRuleId(value: unknown): value is CompetitionRuleId {
-  return value === 'rm2026' || value === 'rm2027'
+export function getRegisteredCompetitionRules(
+  registry: Record<string, CompetitionRuleDescriptor> = COMPETITION_RULES
+): CompetitionRuleDescriptor[] {
+  return Object.values(registry)
+}
+
+export function isValidCompetitionRuleId(
+  value: unknown,
+  registry: Record<string, CompetitionRuleDescriptor> = COMPETITION_RULES
+): value is CompetitionRuleId {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(registry, value)
 }
 
 export function getTeamLabel(team: Team): string {
@@ -130,12 +151,13 @@ export function getTeamLabel(team: Team): string {
 export function buildOperatorPositionRecord(
   ruleId: CompetitionRuleId,
   team: Team,
-  roleKey: string
+  roleKey: string,
+  registry: Record<string, CompetitionRuleDescriptor> = COMPETITION_RULES
 ): OperatorPositionRecord | null {
-  if (!isValidCompetitionRuleId(ruleId)) return null
+  if (!isValidCompetitionRuleId(ruleId, registry)) return null
   if (team !== 'red' && team !== 'blue') return null
 
-  const rule = COMPETITION_RULES[ruleId]
+  const rule = registry[ruleId]
   const slot = rule.operatorRoleSlots.find(item => item.roleKey === roleKey)
   if (!slot || !slot.connectable) return null
 
@@ -161,9 +183,10 @@ export function buildOperatorPositionRecord(
  */
 export function validateOperatorPositionForRule(
   ruleId: CompetitionRuleId,
-  candidate: unknown
+  candidate: unknown,
+  registry: Record<string, CompetitionRuleDescriptor> = COMPETITION_RULES
 ): OperatorPositionRecord | null {
-  if (!isValidCompetitionRuleId(ruleId)) return null
+  if (!isValidCompetitionRuleId(ruleId, registry)) return null
   if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return null
 
   const raw = candidate as Record<string, unknown>
@@ -171,7 +194,7 @@ export function validateOperatorPositionForRule(
   if (raw.team !== 'red' && raw.team !== 'blue') return null
   if (typeof raw.roleKey !== 'string' || !raw.roleKey) return null
 
-  const built = buildOperatorPositionRecord(ruleId, raw.team, raw.roleKey)
+  const built = buildOperatorPositionRecord(ruleId, raw.team, raw.roleKey, registry)
   if (!built) return null
 
   if (raw.roleLabel !== undefined && raw.roleLabel !== built.roleLabel) {
@@ -218,9 +241,26 @@ export interface RuleOrPositionSwitchEvent {
 
 export type RuleOrPositionSwitchListener = (event: RuleOrPositionSwitchEvent) => void
 
-export function createCompetitionRuleManager(options: { storage?: StorageLike | null } = {}) {
+export function createCompetitionRuleManager(
+  options: {
+    storage?: StorageLike | null
+    rules?: Record<string, CompetitionRuleDescriptor>
+    persistLegacyKeys?: boolean
+  } = {}
+) {
+  const registry = options.rules ? reactive({ ...options.rules }) : COMPETITION_RULES
+  const persistLegacy = options.persistLegacyKeys ?? true
   const getStorage = (): StorageLike | null =>
     options.storage !== undefined ? options.storage : getDefaultStorage()
+
+  const ensureRuleBuckets = (ruleId: CompetitionRuleId) => {
+    if (!(ruleId in state.positionsByRule)) {
+      state.positionsByRule[ruleId] = null
+    }
+    if (!(ruleId in state.draftTeamByRule)) {
+      state.draftTeamByRule[ruleId] = 'red'
+    }
+  }
 
   const readPersistedRuleId = (): CompetitionRuleId => {
     const storage = getStorage()
@@ -239,37 +279,37 @@ export function createCompetitionRuleManager(options: { storage?: StorageLike | 
       if (parsed && typeof parsed === 'object' && 'ruleId' in parsed) {
         parsed = (parsed as { ruleId: unknown }).ruleId
       }
-      return isValidCompetitionRuleId(parsed) ? parsed : DEFAULT_COMPETITION_RULE_ID
+      return isValidCompetitionRuleId(parsed, registry) ? parsed : DEFAULT_COMPETITION_RULE_ID
     } catch {
       return DEFAULT_COMPETITION_RULE_ID
     }
   }
 
-  const readPersistedPositions = (): Record<CompetitionRuleId, OperatorPositionRecord | null> => {
-    const empty: Record<CompetitionRuleId, OperatorPositionRecord | null> = {
-      rm2026: null,
-      rm2027: null
+  const readPersistedPositions = (): Record<string, OperatorPositionRecord | null> => {
+    const result: Record<string, OperatorPositionRecord | null> = {}
+    for (const ruleId of Object.keys(registry)) {
+      result[ruleId] = null
     }
     const storage = getStorage()
-    if (!storage) return empty
+    if (!storage) return result
     try {
       const raw = storage.getItem(OPERATOR_POSITIONS_STORAGE_KEY)
-      if (!raw) return empty
+      if (!raw) return result
       const parsed = JSON.parse(raw) as Record<string, unknown>
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty
-      return {
-        rm2026: validateOperatorPositionForRule('rm2026', parsed.rm2026),
-        rm2027: validateOperatorPositionForRule('rm2027', parsed.rm2027)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return result
+      for (const ruleId of Object.keys(registry)) {
+        result[ruleId] = validateOperatorPositionForRule(ruleId, parsed[ruleId], registry)
       }
+      return result
     } catch {
-      return empty
+      return result
     }
   }
 
   const state = reactive<{
     activeRuleId: CompetitionRuleId
-    positionsByRule: Record<CompetitionRuleId, OperatorPositionRecord | null>
-    draftTeamByRule: Record<CompetitionRuleId, Team>
+    positionsByRule: Record<string, OperatorPositionRecord | null>
+    draftTeamByRule: Record<string, Team>
     sessionEpoch: number
   }>({
     activeRuleId: DEFAULT_COMPETITION_RULE_ID,
@@ -287,6 +327,7 @@ export function createCompetitionRuleManager(options: { storage?: StorageLike | 
   const listeners = new Set<RuleOrPositionSwitchListener>()
 
   const persistRuleId = (ruleId: CompetitionRuleId) => {
+    if (!persistLegacy) return
     const storage = getStorage()
     if (!storage) return
     try {
@@ -297,16 +338,15 @@ export function createCompetitionRuleManager(options: { storage?: StorageLike | 
   }
 
   const persistPositions = () => {
+    if (!persistLegacy) return
     const storage = getStorage()
     if (!storage) return
     try {
-      storage.setItem(
-        OPERATOR_POSITIONS_STORAGE_KEY,
-        JSON.stringify({
-          rm2026: state.positionsByRule.rm2026,
-          rm2027: state.positionsByRule.rm2027
-        })
-      )
+      const payload: Record<string, OperatorPositionRecord | null> = {}
+      for (const ruleId of Object.keys(registry)) {
+        payload[ruleId] = state.positionsByRule[ruleId] ?? null
+      }
+      storage.setItem(OPERATOR_POSITIONS_STORAGE_KEY, JSON.stringify(payload))
     } catch {
       // Ignore quota or storage errors
     }
@@ -315,23 +355,28 @@ export function createCompetitionRuleManager(options: { storage?: StorageLike | 
   const reloadFromStorage = () => {
     state.activeRuleId = readPersistedRuleId()
     const loadedPositions = readPersistedPositions()
-    state.positionsByRule.rm2026 = loadedPositions.rm2026
-    state.positionsByRule.rm2027 = loadedPositions.rm2027
-    if (loadedPositions.rm2026) {
-      state.draftTeamByRule.rm2026 = loadedPositions.rm2026.team
-    }
-    if (loadedPositions.rm2027) {
-      state.draftTeamByRule.rm2027 = loadedPositions.rm2027.team
+    for (const ruleId of Object.keys(registry)) {
+      ensureRuleBuckets(ruleId)
+      const pos = loadedPositions[ruleId] ?? null
+      state.positionsByRule[ruleId] = pos
+      if (pos) {
+        state.draftTeamByRule[ruleId] = pos.team
+      }
     }
   }
 
   reloadFromStorage()
 
-  const activeRule = computed<CompetitionRuleDescriptor>(() => COMPETITION_RULES[state.activeRuleId])
-  const activeOperatorPosition = computed<OperatorPositionRecord | null>(
-    () => state.positionsByRule[state.activeRuleId]
+  const registeredRules = computed<CompetitionRuleDescriptor[]>(() => Object.values(registry))
+  const activeRule = computed<CompetitionRuleDescriptor>(
+    () => registry[state.activeRuleId] ?? Object.values(registry)[0]
   )
-  const activeDraftTeam = computed<Team>(() => state.draftTeamByRule[state.activeRuleId])
+  const activeOperatorPosition = computed<OperatorPositionRecord | null>(
+    () => state.positionsByRule[state.activeRuleId] ?? null
+  )
+  const activeDraftTeam = computed<Team>(
+    () => state.draftTeamByRule[state.activeRuleId] ?? 'red'
+  )
 
   const emitSwitch = (event: RuleOrPositionSwitchEvent) => {
     for (const listener of listeners) {
@@ -339,16 +384,38 @@ export function createCompetitionRuleManager(options: { storage?: StorageLike | 
     }
   }
 
+  const registerRule = (descriptor: CompetitionRuleDescriptor): void => {
+    registry[descriptor.id] = descriptor
+    ensureRuleBuckets(descriptor.id)
+  }
+
+  const unregisterRule = (ruleId: CompetitionRuleId): boolean => {
+    if (ruleId === 'rm2026' || ruleId === 'rm2027') return false
+    if (!isValidCompetitionRuleId(ruleId, registry)) return false
+    if (state.activeRuleId === ruleId) {
+      selectCompetitionRule(DEFAULT_COMPETITION_RULE_ID)
+    }
+    delete registry[ruleId]
+    delete state.positionsByRule[ruleId]
+    delete state.draftTeamByRule[ruleId]
+    return true
+  }
+
+  const getRule = (ruleId: CompetitionRuleId): CompetitionRuleDescriptor | null =>
+    registry[ruleId] ?? null
+
   const selectCompetitionRule = (nextRuleId: CompetitionRuleId): boolean => {
-    if (!isValidCompetitionRuleId(nextRuleId)) {
+    if (!isValidCompetitionRuleId(nextRuleId, registry)) {
       throw new Error(`Unsupported competition rule: ${String(nextRuleId)}`)
     }
+    ensureRuleBuckets(nextRuleId)
     const previousRuleId = state.activeRuleId
-    const previousPosition = state.positionsByRule[previousRuleId]
+    const previousPosition = state.positionsByRule[previousRuleId] ?? null
     // Re-validate remembered position for the target rule
     const validatedTargetPosition = validateOperatorPositionForRule(
       nextRuleId,
-      state.positionsByRule[nextRuleId]
+      state.positionsByRule[nextRuleId],
+      registry
     )
     state.positionsByRule[nextRuleId] = validatedTargetPosition
     if (validatedTargetPosition) {
@@ -378,6 +445,7 @@ export function createCompetitionRuleManager(options: { storage?: StorageLike | 
 
   const setDraftTeam = (team: Team, ruleId: CompetitionRuleId = state.activeRuleId) => {
     if (team !== 'red' && team !== 'blue') return
+    ensureRuleBuckets(ruleId)
     state.draftTeamByRule[ruleId] = team
   }
 
@@ -386,9 +454,9 @@ export function createCompetitionRuleManager(options: { storage?: StorageLike | 
     roleKey: string,
     ruleId: CompetitionRuleId = state.activeRuleId
   ): OperatorPositionRecord => {
-    const nextPosition = buildOperatorPositionRecord(ruleId, team, roleKey)
+    const nextPosition = buildOperatorPositionRecord(ruleId, team, roleKey, registry)
     if (!nextPosition) {
-      const rule = COMPETITION_RULES[ruleId]
+      const rule = registry[ruleId]
       const slot = rule?.operatorRoleSlots.find(item => item.roleKey === roleKey)
       if (slot && !slot.connectable) {
         throw new Error(slot.pendingReason ?? `${slot.roleLabel} 暂不可连接`)
@@ -396,7 +464,8 @@ export function createCompetitionRuleManager(options: { storage?: StorageLike | 
       throw new Error(`当前规则（${rule?.label ?? ruleId}）不支持该操控位置`)
     }
 
-    const previousPosition = state.positionsByRule[ruleId]
+    ensureRuleBuckets(ruleId)
+    const previousPosition = state.positionsByRule[ruleId] ?? null
     state.draftTeamByRule[ruleId] = team
     state.positionsByRule[ruleId] = nextPosition
     persistPositions()
@@ -423,7 +492,8 @@ export function createCompetitionRuleManager(options: { storage?: StorageLike | 
   }
 
   const clearOperatorPosition = (ruleId: CompetitionRuleId = state.activeRuleId) => {
-    const previousPosition = state.positionsByRule[ruleId]
+    ensureRuleBuckets(ruleId)
+    const previousPosition = state.positionsByRule[ruleId] ?? null
     state.positionsByRule[ruleId] = null
     persistPositions()
 
@@ -448,18 +518,23 @@ export function createCompetitionRuleManager(options: { storage?: StorageLike | 
   }
 
   const encodeActiveRuleCommand = (messageType: string, payload: unknown): Promise<Uint8Array> => {
-    return COMPETITION_RULES[state.activeRuleId].encodeCommand(messageType, payload)
+    return activeRule.value.encodeCommand(messageType, payload)
   }
 
   const isActiveRuleCommandEnabled = (messageType: string): boolean => {
-    return COMPETITION_RULES[state.activeRuleId].isCommandEnabled(messageType)
+    return activeRule.value.isCommandEnabled(messageType)
   }
 
   return {
     state,
+    registry,
+    registeredRules,
     activeRule,
     activeOperatorPosition,
     activeDraftTeam,
+    registerRule,
+    unregisterRule,
+    getRule,
     reloadFromStorage,
     selectCompetitionRule,
     setDraftTeam,

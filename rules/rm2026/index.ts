@@ -3,6 +3,7 @@ import { adaptRm2026Message, isValidRobotId } from '@rules/rm2026/adapter'
 import { decodeRm2026Message } from '@rules/rm2026/decoder'
 import type { Rm2026RobotStaticStatus } from '@rules/rm2026/types'
 import type { Team } from '@core/models/match/MatchState'
+import { createRm2026ConfigSchema } from '@rules/rm2026/configSchema'
 export { DEFAULT_MQTT_CONFIG } from './defaults'
 export { encodeRm2026Command } from '@rules/rm2026/commands'
 export { createRm2026ControlRule } from '@rules/rm2026/control'
@@ -127,6 +128,14 @@ export function parseRm2026Identity(clientId: string): { robotId: number; team: 
   const robotId = parseRm2026ClientId(clientId)
   return robotId === null ? null : { robotId, team: robotId < 100 ? 'red' : 'blue' }
 }
+
+export const RM2026_CONFIG_SCHEMA = createRm2026ConfigSchema({
+  ruleId: RULE_ID,
+  ruleLabel: RULE_LABEL,
+  operatorRoleSlots: RM2026_OPERATOR_ROLE_SLOTS,
+  viewableRobots: RM2026_VIEWABLE_ROBOTS,
+  parseClientId: parseRm2026ClientId
+})
 
 // One Rule instance is bound to one established MQTT connection identity.
 export function createRm2026Rule(options: Rm2026RuleOptions): MqttRule {
