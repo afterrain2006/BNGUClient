@@ -24,10 +24,11 @@ const bundle = await build({
       export { mqttAdapter } from '../src/communication/mqtt/mqttAdapter'
       export { createMqttSessionController } from '../src/app/mqttSessionLifecycle'
       export { createCompetitionRuleManager } from '../src/app/competitionRules'
+      export { createSetupConfigStore } from '../src/app/setupConfigStore'
       export { createPinia, setActivePinia } from 'pinia'
       export { effectScope, nextTick } from 'vue'
       export { useDashboardStore } from '../src/state'
-      export { default as CockpitSettingsDialog } from '../src/ui/cockpit/CockpitSettingsDialog.vue'
+      export { default as SetupWizardDialog } from '../src/ui/setup/SetupWizardDialog.vue'
     `,
     resolveDir: fileURLToPath(new URL('.', import.meta.url)),
     loader: 'ts'
@@ -42,14 +43,14 @@ const bundle = await build({
       name: 'mqtt-settings-script',
       setup(buildObj) {
         buildObj.onLoad({ filter: /\.vue$/ }, ({ path }) => {
-          if (!path.endsWith('CockpitSettingsDialog.vue')) {
+          if (!path.endsWith('SetupWizardDialog.vue')) {
             return { contents: 'export default {}', loader: 'js' }
           }
           const { descriptor } = parse(readFileSync(path, 'utf8'), { filename: path })
           return {
             contents: compileScript(descriptor, { id: 'mqtt-endpoint-test' }).content,
             loader: 'ts',
-            resolveDir: fileURLToPath(new URL('../src/ui/cockpit/', import.meta.url))
+            resolveDir: fileURLToPath(new URL('../src/ui/setup/', import.meta.url))
           }
         })
       }
@@ -93,12 +94,13 @@ const {
   mqttAdapter,
   createMqttSessionController,
   createCompetitionRuleManager,
+  createSetupConfigStore,
   createPinia,
   setActivePinia,
   effectScope,
   nextTick,
   useDashboardStore,
-  CockpitSettingsDialog
+  SetupWizardDialog
 } = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString('base64')}`
 )
@@ -222,41 +224,68 @@ test('resolveMqttEndpoint rejects unsupported schemes, malformed hosts, and inva
 
 test('settings keep invalid host and URL edits from emitting a connect request', async () => {
   setActivePinia(createPinia())
-  const store = useDashboardStore()
+  useDashboardStore()
+  const storage = createMemoryStorage()
+  const ruleManager = createCompetitionRuleManager({ storage, persistLegacyKeys: false })
+  const setupStore = createSetupConfigStore({ storage, ruleManager })
+  const slot = ruleManager.activeRule.value.operatorRoleSlots.find(s => s.connectable)
+  setupStore.updateRuleField('team', 'red')
+  setupStore.updateRuleField('roleKey', slot.roleKey)
+
   const scope = effectScope()
   const events = []
-  const form = scope.run(() => CockpitSettingsDialog.setup({}, {
-    emit: event => events.push(event),
-    expose() {}
-  }))
+  let exposed = null
+  scope.run(() =>
+    SetupWizardDialog.setup(
+      {
+        visible: true,
+        initialStep: 'mqtt',
+        setupStore,
+        ruleManager,
+        codecOptions: [],
+        udpDecoderBackendLabel: '未启动',
+        udpOutputResolutionLabel: '未就绪',
+        udpRuntimePhase: 'idle',
+        udpRuntimeLabel: '未启动',
+        udpLastError: '',
+        mqttActiveClientId: null
+      },
+      {
+        emit: event => events.push(event),
+        expose: value => {
+          exposed = value
+        }
+      }
+    )
+  )
 
   try {
-    form.ipAddress.value = 'invalid host'
+    setupStore.updateMqttHost('invalid host')
     await nextTick()
-    assert.equal(form.ipAddress.value, 'invalid host')
-    assert.ok(form.ipAddressError.value)
-    store.mqttConfig.port = 1884
+    assert.equal(setupStore.draft.common.mqtt.host, 'invalid host')
+    assert.ok(exposed.mqttHostError.value)
+    setupStore.updateMqttPort(1884)
     await nextTick()
-    assert.equal(form.ipAddress.value, 'invalid host')
-    assert.equal(form.mqttEndpointValidation.value.ok, false)
-    form.requestMqttConnection()
+    assert.equal(setupStore.draft.common.mqtt.host, 'invalid host')
+    assert.equal(exposed.mqttEndpointValidation.value.ok, false)
+    exposed.requestMqttConnection()
     assert.deepEqual(events, [])
 
-    form.ipAddress.value = '192.168.1.50'
+    setupStore.updateMqttHost('192.168.1.50')
     await nextTick()
-    store.mqttConfig.brokerUrl = 'invalid-broker-url'
+    setupStore.updateMqttBrokerUrl('invalid-broker-url')
     await nextTick()
-    store.mqttConfig.port = 1883
+    setupStore.updateMqttPort(1883)
     await nextTick()
-    assert.equal(store.mqttConfig.brokerUrl, 'invalid-broker-url')
-    assert.equal(form.mqttEndpointValidation.value.ok, false)
-    form.requestMqttConnection()
+    assert.equal(setupStore.draft.common.mqtt.brokerUrl, 'invalid-broker-url')
+    assert.equal(exposed.mqttEndpointValidation.value.ok, false)
+    exposed.requestMqttConnection()
     assert.deepEqual(events, [])
 
-    store.mqttConfig.brokerUrl = 'mqtt://192.168.1.51'
+    setupStore.updateMqttBrokerUrl('mqtt://192.168.1.51')
     await nextTick()
-    assert.equal(form.mqttEndpointValidation.value.brokerUrl, 'mqtt://192.168.1.51:1883')
-    form.requestMqttConnection()
+    assert.equal(exposed.mqttEndpointValidation.value.brokerUrl, 'mqtt://192.168.1.51:1883')
+    exposed.requestMqttConnection()
     assert.deepEqual(events, ['connect-mqtt'])
   } finally {
     scope.stop()
@@ -365,12 +394,12 @@ test('mqttAdapter.connect validates endpoint before invoking backend and makes z
 test('all connection entry points share unified mqttEndpoint validation without localhost fallback', () => {
   for (const file of [
     'src/app/mqttSessionLifecycle.ts',
+    'src/app/setupConfigStore.ts',
     'src/communication/mqtt/mqttAdapter.ts',
-    'src/desktop/api.ts',
-    'src/ui/cockpit/CockpitSettingsDialog.vue'
+    'src/desktop/api.ts'
   ]) {
     assert.match(read(file), /mqttEndpoint/, file)
   }
-  assert.doesNotMatch(read('src/ui/cockpit/CockpitSettingsDialog.vue'), /match\?\.\[2\]\s*\|\|\s*'127\.0\.0\.1'/)
+  assert.doesNotMatch(read('src/ui/setup/SetupWizardDialog.vue'), /match\?\.\[2\]\s*\|\|\s*'127\.0\.0\.1'/)
   assert.doesNotMatch(read('src/app/mqttSessionLifecycle.ts'), /match\?\.\[1\]\s*\|\|\s*'127\.0\.0\.1'/)
 })

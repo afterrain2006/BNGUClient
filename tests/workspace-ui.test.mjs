@@ -202,8 +202,10 @@ test('new workspace views do not decode MQTT or import RM2026 implementations', 
     'src/app/App.vue',
     'src/ui/cockpit/CockpitOverlay.vue',
     'src/ui/cockpit/CockpitViewport.vue',
-    'src/ui/cockpit/CockpitSettingsDialog.vue',
+    'src/ui/setup/SetupWizardDialog.vue',
+    'src/ui/setup/RuleConfigSchemaRenderer.vue',
     'src/ui/hud/CockpitHudWorkspace.vue',
+    'src/pages/Settings.vue',
     'src/pages/Telemetry.vue'
   ]) {
     assert.doesNotMatch(read(path), /from ['"][^'"]*(?:rules\/rm2026|mqttPayloadDecoder|mqtt_data|protobuf|adaptor\/tauri)/, path)
@@ -343,14 +345,18 @@ test('CockpitViewport stays mounted and useCockpitVideo guards against stale sta
   }
 })
 
-test('CockpitSettingsDialog emits connection intents and useCockpitInput centralizes focus ownership, manual arming and Esc order', async () => {
-  const settingsDialog = read('src/ui/cockpit/CockpitSettingsDialog.vue')
-  assert.match(settingsDialog, /<VideoSourceManager/)
-  assert.match(settingsDialog, /<RoboModeSettings/)
-  assert.match(settingsDialog, /<DashboardConfigManager/)
-  assert.match(settingsDialog, /emit\('apply-and-connect'\)/)
-  assert.match(settingsDialog, /emit\('connect-mqtt'\)/)
-  assert.match(settingsDialog, /emit\('disconnect-mqtt'\)/)
+test('SetupWizardDialog and Settings emit connection intents and useCockpitInput centralizes focus ownership, manual arming and Esc order', async () => {
+  const wizardDialog = read('src/ui/setup/SetupWizardDialog.vue')
+  const customSettings = read('src/pages/Settings.vue')
+  assert.match(customSettings, /<VideoSourceManager/)
+  assert.match(customSettings, /<RoboModeSettings/)
+  assert.match(customSettings, /<DashboardConfigManager/)
+  assert.match(customSettings, /<RuleConfigSchemaRenderer/)
+  assert.match(wizardDialog, /<RuleConfigSchemaRenderer/)
+  assert.match(wizardDialog, /emit\('confirm-and-connect'\)/)
+  assert.match(wizardDialog, /emit\('connect-mqtt'\)/)
+  assert.match(wizardDialog, /emit\('disconnect-mqtt'\)/)
+  assert.match(wizardDialog, /emit\('start-udp'/)
 
   let blurListener = null
   let mqttRevision = 10
