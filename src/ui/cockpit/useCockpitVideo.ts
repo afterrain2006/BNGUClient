@@ -10,6 +10,13 @@ import { storeToRefs } from 'pinia'
 import { useDashboardStore } from '@/state'
 import type { UdpConfig, UdpStats, VideoSource } from '@/config/types'
 import { VIDEO_CONSTRAINTS } from '@/config/defaults'
+import {
+  deriveUdpRuntimePhase,
+  formatUdpRuntimePhaseLabel,
+  resolveUdpSnapshot,
+  type UdpRuntimePhase,
+  type ValidatedUdpSnapshot
+} from '@/communication/udp/udpEndpoint'
 
 export const MIN_ZOOM = 1.0
 export const MAX_ZOOM = 10.0
@@ -306,6 +313,8 @@ export function useCockpitVideo() {
   const udpNativeActive = ref(false)
   const udpMjpegStreamUrl = ref('')
   const activeVideoSource = ref<VideoSource | null>(null)
+  const activeUdpSnapshot = ref<ValidatedUdpSnapshot | null>(null)
+  const udpLastError = ref('')
 
   // Video zoom
   const videoZoom = ref(loadSavedVideoZoom())
@@ -328,6 +337,15 @@ export function useCockpitVideo() {
     const height = udpStats.value.outputHeight ?? 0
     return width > 0 && height > 0 ? `${width}x${height}` : '等待分辨率'
   })
+  const udpRuntimePhase = computed<UdpRuntimePhase>(() =>
+    deriveUdpRuntimePhase({
+      udpStreamStatus: udpStreamStatus.value,
+      udpStats: udpStats.value,
+      videoSize: videoSize.value,
+      videoStatus: videoStatus.value
+    })
+  )
+  const udpRuntimeLabel = computed(() => formatUdpRuntimePhaseLabel(udpRuntimePhase.value))
 
   // Internal lifecycle & concurrency state
   let disposed = false
@@ -1079,6 +1097,7 @@ export function useCockpitVideo() {
     udpStreamStatus.value = 'disconnected'
     if (!options.preserveGeneration) {
       activeVideoSource.value = null
+      activeUdpSnapshot.value = null
       cameraStatus.value = '未连接'
     }
     console.log('[UDP] 视频流接收已停止')
@@ -1136,18 +1155,39 @@ export function useCockpitVideo() {
     await cleanup({ preserveGeneration: false, preserveWasConnected: false })
   }
 
-  async function startUdpStream(existingGeneration?: number): Promise<void> {
+  async function startUdpStream(
+    existingGeneration?: number,
+    explicitSnapshot?: ValidatedUdpSnapshot
+  ): Promise<void> {
     const generation = existingGeneration ?? ++operationGeneration
     activeStreamGeneration = generation
 
+    const resolvedSnapshot = explicitSnapshot
+      ? { ok: true as const, snapshot: Object.freeze({ ...explicitSnapshot }) }
+      : resolveUdpSnapshot(udpConfig.value)
+
+    if (!resolvedSnapshot.ok) {
+      udpLastError.value = resolvedSnapshot.error
+      udpStreamStatus.value = 'error'
+      videoStatus.value = `UDP 参数错误: ${resolvedSnapshot.error}`
+      activeStreamGeneration = 0
+      return
+    }
+
+    const snapshot = resolvedSnapshot.snapshot
+
     if (!globalThis.window?.api?.udpStream) {
       console.error('[UDP] UDP API 不可用')
+      udpLastError.value = 'UDP 功能不可用'
+      udpStreamStatus.value = 'error'
       videoStatus.value = 'UDP 功能不可用'
       return
     }
 
     if (!udpCanvasEl.value || !videoEl.value) {
       console.error('[UDP] Canvas 或 Video 元素未找到')
+      udpLastError.value = 'UI 元素未就绪'
+      udpStreamStatus.value = 'error'
       videoStatus.value = 'UI 元素未就绪'
       return
     }
@@ -1159,16 +1199,18 @@ export function useCockpitVideo() {
       await cleanup({ preserveGeneration: true, preserveWasConnected: true })
       if (!isAttemptActive(generation)) return
 
+      udpLastError.value = ''
+      activeUdpSnapshot.value = snapshot
       resetUdpStatsForNewStream()
       udpStreamStatus.value = 'connecting'
 
-      const requestedUdpCodec = udpConfig.value.codec as UdpCodecPreference
+      const requestedUdpCodec = snapshot.codec as UdpCodecPreference
       console.log(`[UDP] Requested codec mode: ${requestedUdpCodec}`)
       const effectiveUdpCodec = await resolveUdpCodecPreference(requestedUdpCodec)
       if (!isAttemptActive(generation)) return
 
       activeUdpCodec = effectiveUdpCodec as ActiveUdpCodec
-      const preference = udpConfig.value.renderer ?? 'auto'
+      const preference = snapshot.renderer
       const capabilities = await getDecodeCapabilities()
       if (!isAttemptActive(generation)) return
 
@@ -1262,10 +1304,10 @@ export function useCockpitVideo() {
       }
 
       const result = await globalThis.window.api.udpStream.start({
-        host: udpConfig.value.host,
-        sourceHost: udpConfig.value.sourceHost,
-        port: udpConfig.value.port,
-        bufferSize: udpConfig.value.bufferSize,
+        host: snapshot.host,
+        sourceHost: snapshot.sourceHost,
+        port: snapshot.port,
+        bufferSize: snapshot.bufferSize,
         codec: effectiveUdpCodec,
         requestedCodec: requestedUdpCodec,
         codecDecisionReason:
@@ -1314,7 +1356,7 @@ export function useCockpitVideo() {
         }
         cameraStatus.value = `UDP [${
           renderer === 'native' ? '原生硬解' : '兼容显示'
-        }] (${udpConfig.value.port})`
+        }] (${snapshot.port})`
         videoStatus.value = '等待首帧...'
         wasConnected.value = true
         if (effectiveUdpCodec === 'mjpeg') {
@@ -1344,9 +1386,11 @@ export function useCockpitVideo() {
         await stopUdpStream({ preserveGeneration: true })
         if (!isAttemptActive(generation)) return
         activeStreamGeneration = 0
+        activeUdpSnapshot.value = null
         wasConnected.value = false
         udpStreamStatus.value = 'error'
-        videoStatus.value = `UDP 启动失败: ${udpStartError || '未知错误'}`
+        udpLastError.value = String(udpStartError || '未知错误')
+        videoStatus.value = `UDP 启动失败: ${udpLastError.value}`
         console.error('[UDP] 启动失败:', udpStartError || result)
       }
     } catch (error) {
@@ -1358,9 +1402,11 @@ export function useCockpitVideo() {
       await stopUdpStream({ preserveGeneration: true })
       if (!isAttemptActive(generation)) return
       activeStreamGeneration = 0
+      activeUdpSnapshot.value = null
       wasConnected.value = false
       udpStreamStatus.value = 'error'
-      videoStatus.value = `UDP 错误: ${error instanceof Error ? error.message : '未知错误'}`
+      udpLastError.value = error instanceof Error ? error.message : '未知错误'
+      videoStatus.value = `UDP 错误: ${udpLastError.value}`
       console.error('[UDP] 启动异常:', error)
     }
   }
@@ -1517,7 +1563,7 @@ export function useCockpitVideo() {
     }
   }
 
-  async function connect(): Promise<void> {
+  async function connect(options: { udpSnapshot?: ValidatedUdpSnapshot } = {}): Promise<void> {
     const generation = ++operationGeneration
     activeStreamGeneration = generation
     isConnecting.value = true
@@ -1532,7 +1578,7 @@ export function useCockpitVideo() {
         return
       }
       if (targetSource === 'udp') {
-        await startUdpStream(generation)
+        await startUdpStream(generation, options.udpSnapshot)
         return
       }
       await connectCamera(generation)
@@ -1548,6 +1594,12 @@ export function useCockpitVideo() {
         isConnecting.value = false
       }
     }
+  }
+
+  async function startUdpWithSnapshot(snapshot: ValidatedUdpSnapshot): Promise<void> {
+    videoSource.value = 'udp'
+    store.setVideoSource('udp')
+    await connect({ udpSnapshot: snapshot })
   }
 
   async function switchSource(nextSource: VideoSource, autoConnect = true): Promise<void> {
@@ -1604,6 +1656,7 @@ export function useCockpitVideo() {
           return
         }
         console.error('[UDP] 错误:', error)
+        udpLastError.value = error
         udpStreamStatus.value = 'error'
         videoStatus.value = `UDP 错误: ${error}`
       })
@@ -1688,6 +1741,10 @@ export function useCockpitVideo() {
     udpNativeActive,
     udpMjpegStreamUrl,
     activeVideoSource,
+    activeUdpSnapshot,
+    udpLastError,
+    udpRuntimePhase,
+    udpRuntimeLabel,
 
     // Zoom state & controls
     videoZoom,
@@ -1712,6 +1769,7 @@ export function useCockpitVideo() {
     cleanup,
     switchSource,
     startUdpStream,
+    startUdpWithSnapshot,
     stopUdpStream,
     startVideoFile,
     connectCamera,
