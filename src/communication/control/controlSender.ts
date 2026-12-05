@@ -12,25 +12,31 @@ export function createControlSender(options: {
   let generation = 0
   let connection: string | null = null
   let disposed = false
-  let sendingGeneration: number | undefined
+  let sending: { publishing: boolean } | null = null
+  let pendingRelease: OperatorInput | null = null
   let pending: OperatorInput | null = null
 
-  async function dispatch(input: OperatorInput, session: number): Promise<void> {
-    sendingGeneration = session
+  async function dispatch(input: OperatorInput): Promise<void> {
+    const session = generation
+    const operation = { publishing: false }
+    sending = operation
     try {
       const messages = await options.rule.encode(input)
       for (const message of messages) {
         if (session !== generation || disposed || connection === null) return
+        operation.publishing = true
         if (!await options.publish(message)) throw new Error('MQTT control publish failed')
+        operation.publishing = false
       }
     } catch (error) {
       if (session === generation && !disposed) options.onError(error)
     } finally {
-      if (sendingGeneration === session) {
-        sendingGeneration = undefined
-        const next = pending
-        pending = null
-        if (next) void dispatch(next, session)
+      if (sending === operation) {
+        sending = null
+        const next = pendingRelease ?? pending
+        if (pendingRelease) pendingRelease = null
+        else pending = null
+        if (next) void dispatch(next)
       }
     }
   }
@@ -41,7 +47,8 @@ export function createControlSender(options: {
       connection = identity
       generation += 1
       pending = null
-      sendingGeneration = undefined
+      pendingRelease = null
+      sending = null
     },
     send(
       input: OperatorInput,
@@ -51,21 +58,27 @@ export function createControlSender(options: {
       if (sendOptions.cancelInFlight) {
         generation += 1
         pending = null
-        sendingGeneration = undefined
-        void dispatch(input, generation)
+        // Encoding can be superseded, but an issued publish must finish before release.
+        if (sending?.publishing) {
+          pendingRelease = input
+        } else {
+          pendingRelease = null
+          void dispatch(input)
+        }
         return
       }
-      if (sendingGeneration === generation) {
+      if (sending) {
         pending = sendOptions.force || !pending ? input : mergeOperatorInputs(pending, input)
       } else {
-        void dispatch(input, generation)
+        void dispatch(input)
       }
     },
     dispose(): void {
       disposed = true
       generation += 1
       pending = null
-      sendingGeneration = undefined
+      pendingRelease = null
+      sending = null
     }
   }
 }

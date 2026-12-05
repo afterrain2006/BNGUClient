@@ -126,6 +126,7 @@ test('old send completion cannot drain or replace the new connection queue', asy
   sender.send(input(1))
   await tick()
   sender.send(input(2))
+  sender.send(neutralOperatorInput(), { cancelInFlight: true })
   sender.setConnection(null)
   sender.setConnection('103')
   sender.send(input(3))
@@ -198,6 +199,39 @@ test('cancelInFlight drops an in-flight regular frame before publish and immedia
   sender.send(input(7, ['KeyD', 'KeyW']))
   await tick()
   assert.deepEqual(published, [0, 2])
+  sender.dispose()
+})
+
+test('a release waits for an issued publish and precedes input after manual re-arm', async () => {
+  const publishGate = deferred()
+  const issued = []
+  const delivered = []
+  const sender = createControlSender({
+    rule: createRm2026ControlRule(),
+    async publish(message) {
+      const keys = schema.decode(message.payload).keyboardValue
+      issued.push(keys)
+      if (keys === 1) await publishGate.promise
+      delivered.push(keys)
+      return true
+    },
+    onError: error => assert.fail(String(error))
+  })
+  sender.setConnection('session-1')
+  sender.send(input(0, ['KeyW']))
+  await tick()
+  assert.deepEqual(issued, [1])
+
+  sender.send(input(0, ['KeyA']))
+  sender.send(neutralOperatorInput(), { cancelInFlight: true })
+  sender.send(input(0, ['KeyD']))
+  await tick()
+  assert.deepEqual(issued, [1])
+  assert.deepEqual(delivered, [])
+
+  publishGate.resolve()
+  await tick()
+  assert.deepEqual(delivered, [1, 0, 8])
   sender.dispose()
 })
 
