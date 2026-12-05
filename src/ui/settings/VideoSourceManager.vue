@@ -229,12 +229,6 @@ async function enumerateCameraDevices(): Promise<void> {
 }
 
 function handleSourceTypeChange(type: VideoSource) {
-  if (isVideoConnected.value) {
-    // 当用户切换视频源时，只更新连接状态并通知父组件（父组件负责实际连接/断开）
-    isVideoConnected.value = false
-    emit('video-connected', false)
-    store.setVideoConnected(false)
-  }
   selectedVideoSource.value = type
   emit('update:video-source', type)
   store.setVideoSource(type)

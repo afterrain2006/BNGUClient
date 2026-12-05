@@ -38,9 +38,11 @@ test('AI and placeholder distribution are removed without removing client capabi
 })
 
 test('crosshair heat is projected from telemetry rather than a simulation timer', () => {
+  const viewport = read('src/ui/cockpit/CockpitViewport.vue')
   const dashboard = read('src/pages/Cockpit.vue')
-  assert.match(dashboard, /telemetry\.getRobot\(telemetry\.currentRobotId\)/)
-  assert.match(dashboard, /robot\.currentHeat \/ robot\.maxHeat/)
+  assert.match(viewport, /telemetry\.getRobot\(telemetry\.currentRobotId\)/)
+  assert.match(viewport, /robot\.currentHeat \/ robot\.maxHeat/)
+  assert.doesNotMatch(viewport, /heatTimer|muzzleHeat|HEAT_SIMULATION_INTERVAL/)
   assert.doesNotMatch(dashboard, /heatTimer|muzzleHeat|HEAT_SIMULATION_INTERVAL/)
 })
 
