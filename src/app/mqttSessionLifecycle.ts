@@ -453,12 +453,15 @@ export function createMqttSessionController(options: MqttSessionControllerOption
       }
       return {
         authorized: true,
-        sessionKey: `${auth.attemptId}:${auth.sessionEpoch}:${auth.ruleId}:${auth.roleKey}:${auth.clientId}`
+        // A reconnect can reuse the same session ID. Message batches are also
+        // scoped to the connection revision, even if the drop event was missed.
+        sessionKey: `${auth.attemptId}:${auth.sessionEpoch}:${auth.ruleId}:${auth.roleKey}:${auth.clientId}:${getMqttConnectionStamp(status)?.connectionRevision ?? ''}`
       }
     },
     listenerSnapshot => {
       state.ruleListenerStatus = listenerSnapshot.status
       state.ruleListenerError = listenerSnapshot.error
+      if (listenerSnapshot.status !== 'ready' && state.controlArmed) releaseControl()
       emitConnectionState()
     }
   )
@@ -857,8 +860,9 @@ export function createMqttSessionController(options: MqttSessionControllerOption
 
   function armControl(): boolean {
     if (
+      disposed ||
       state.teardownInProgress ||
-      !state.connected ||
+      !state.sessionReady ||
       !isSessionContextCurrentlyValid(authorizedSession) ||
       state.activeClientId !== authorizedSession.clientId
     ) {

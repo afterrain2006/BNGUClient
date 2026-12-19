@@ -1,4 +1,4 @@
-import { validateMqttHost, validateMqttPort } from '@/communication/mqtt/mqttEndpoint'
+import { isValidIpv4, validateMqttPort } from '@/communication/mqtt/mqttEndpoint'
 import type { UdpCodecType, UdpConfig, UdpStats } from '@/config/types'
 
 export const DEFAULT_UDP_HOST = '0.0.0.0'
@@ -7,6 +7,7 @@ export const DEFAULT_UDP_PORT = 3334
 export const DEFAULT_UDP_BUFFER_SIZE = 4 * 1024 * 1024
 export const MIN_UDP_BUFFER_SIZE = 65536
 export const MAX_UDP_BUFFER_SIZE = 32 * 1024 * 1024
+export const UDP_FRAME_TIMEOUT_MS = 3000
 
 export type ValidatedUdpCodec = 'auto' | 'mjpeg' | 'h265'
 export type UdpRendererPreference = 'auto' | 'native' | 'mjpeg'
@@ -18,6 +19,15 @@ export interface ValidatedUdpSnapshot {
   readonly bufferSize: number
   readonly codec: ValidatedUdpCodec
   readonly renderer: UdpRendererPreference
+}
+
+export function sameUdpSnapshot(
+  current: ValidatedUdpSnapshot | null | undefined,
+  next: ValidatedUdpSnapshot
+): boolean {
+  return !!current && current.host === next.host && current.sourceHost === next.sourceHost &&
+    current.port === next.port && current.codec === next.codec &&
+    current.renderer === next.renderer && current.bufferSize === next.bufferSize
 }
 
 export type UdpValidationResult =
@@ -38,6 +48,7 @@ export type UdpRuntimePhase =
   | 'listening'
   | 'waiting-first-frame'
   | 'streaming'
+  | 'stalled'
   | 'error'
 
 export function resolveUdpSnapshot(
@@ -48,20 +59,15 @@ export function resolveUdpSnapshot(
 ): UdpValidationResult {
   const fieldErrors: Record<string, string> = {}
 
-  const rawHost = input.host === undefined || input.host === '' ? DEFAULT_UDP_HOST : input.host
-  const hostResult = validateMqttHost(rawHost)
-  if (!hostResult.ok) {
-    fieldErrors.host = `UDP 监听地址无效：${hostResult.error}`
+  // The receiver binds an IPv4 socket and compares numeric source addresses.
+  const host = input.host === undefined || input.host === '' ? DEFAULT_UDP_HOST : String(input.host).trim()
+  if (!isValidIpv4(host)) {
+    fieldErrors.host = 'UDP 监听地址须填写本机 IPv4 地址或 0.0.0.0'
   }
 
-  let normalizedSourceHost = DEFAULT_UDP_SOURCE_HOST
-  if (input.sourceHost !== undefined && input.sourceHost !== null && String(input.sourceHost).trim() !== '') {
-    const sourceResult = validateMqttHost(String(input.sourceHost))
-    if (!sourceResult.ok) {
-      fieldErrors.sourceHost = `UDP 来源过滤地址无效：${sourceResult.error}`
-    } else {
-      normalizedSourceHost = sourceResult.host
-    }
+  const normalizedSourceHost = String(input.sourceHost ?? DEFAULT_UDP_SOURCE_HOST).trim()
+  if (normalizedSourceHost && !isValidIpv4(normalizedSourceHost)) {
+    fieldErrors.sourceHost = 'UDP 来源过滤请填写发送端的 IPv4 地址，或留空'
   }
 
   const portResult = validateMqttPort(input.port !== undefined ? input.port : DEFAULT_UDP_PORT)
@@ -111,7 +117,7 @@ export function resolveUdpSnapshot(
   }
 
   const snapshot: ValidatedUdpSnapshot = Object.freeze({
-    host: hostResult.ok ? hostResult.host : DEFAULT_UDP_HOST,
+    host,
     sourceHost: normalizedSourceHost,
     port: portResult.ok ? portResult.port : DEFAULT_UDP_PORT,
     bufferSize: rawBuffer,
@@ -131,6 +137,7 @@ export function deriveUdpRuntimePhase(params: {
   udpStats: Partial<UdpStats>
   videoSize: { width: number; height: number }
   videoStatus: string
+  nowMs?: number
 }): UdpRuntimePhase {
   if (params.udpStreamStatus === 'error') {
     return 'error'
@@ -151,6 +158,10 @@ export function deriveUdpRuntimePhase(params: {
     (receivedFrames > 0 && params.videoStatus === '')
 
   if (hasRenderedVideo) {
+    const lastFrame = params.udpStats.lastFrameTime ?? 0
+    if (lastFrame > 0 && (params.nowMs ?? Date.now()) - lastFrame >= UDP_FRAME_TIMEOUT_MS) {
+      return 'stalled'
+    }
     return 'streaming'
   }
   if (totalBytes > 0 || receivedFrames > 0 || params.udpStats.decoderWaitingKeyframe) {
@@ -169,6 +180,8 @@ export function formatUdpRuntimePhaseLabel(phase: UdpRuntimePhase): string {
       return '已收到数据 · 等待首帧'
     case 'streaming':
       return '有画面（正常接收）'
+    case 'stalled':
+      return '图传中断（已超过 3 秒无新帧）'
     case 'error':
       return '运行错误'
     default:

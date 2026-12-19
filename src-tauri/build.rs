@@ -27,8 +27,6 @@ fn main() {
     if target_os == "windows" {
         build.define("_CRT_SECURE_NO_WARNINGS", None);
         build.define("NOMINMAX", None);
-        // Add win32cond.c for Windows threading support
-        build.file("vendor/extra/win32cond.c");
         if target_env == "msvc" {
             build.flag("/EHsc"); // C++ exception handling
 
@@ -66,6 +64,21 @@ fn main() {
         }
     }
 
+    // On MSVC 14.51 the /O2 build of scan.cc crashes during de265_init()
+    // with the bundled HEVC fixture. Isolate that translation unit so the
+    // decode kernels retain their optimized build settings.
+    let scan = "vendor/libde265/scan.cc";
+    if target_env == "msvc" {
+        build.clone().opt_level(0).file(scan).compile("de265_scan");
+    } else {
+        build.file(scan);
+    }
+    if target_os == "windows" {
+        build.file("vendor/extra/win32cond.c");
+    }
+    println!("cargo:rerun-if-changed=vendor/libde265");
+    println!("cargo:rerun-if-changed=vendor/extra/win32cond.c");
+
     // Core decoder source files (exclude en265.cc encoder)
     let core_sources = [
         "alloc_pool.cc",
@@ -91,7 +104,6 @@ fn main() {
         "quality.cc",
         "refpic.cc",
         "sao.cc",
-        "scan.cc",
         "sei.cc",
         "slice.cc",
         "sps.cc",

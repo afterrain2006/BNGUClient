@@ -323,6 +323,18 @@ test('wizard fixed 5-step order, free jumping, missing-identity MQTT blocking, a
     assert.equal(setupStore.derivedOperatorIdentity.value?.clientId, '1')
     exposed.requestMqttConnection()
     assert.equal(events.filter(e => e.event === 'connect-mqtt').length, 1)
+
+    // The fallback text must remain useful when the clipboard is unavailable.
+    setupStore.updateMqttUsername('private-user')
+    setupStore.runtimeMqttPassword.value = 'private-password'
+    await exposed.copyDiagnostics()
+    assert.match(exposed.diagnosticText.value, /10\.1\.2\.3:1885/)
+    assert.match(exposed.diagnosticText.value, /累计提交 未知/)
+    assert.doesNotMatch(exposed.diagnosticText.value, /private-user|private-password/)
+    setupStore.updateMqttBrokerUrl('mqtt://user:private-value@example.com:3333')
+    assert.equal(setupStore.runtimeMqttPassword.value, '')
+    await exposed.copyDiagnostics()
+    assert.doesNotMatch(exposed.diagnosticText.value, /private-value/)
   } finally {
     scope.stop()
   }
@@ -377,7 +389,7 @@ test('UDP is independent of MQTT host, passes validated snapshot, and distinguis
           return { success: true, mjpegStreamUrl: 'http://127.0.0.1:19001/stream.mjpeg' }
         },
         stop: async () => ({ success: true }),
-        getStatus: async () => ({ running: false })
+        getStatus: async () => ({ running: true })
       }
     }
   }
@@ -421,13 +433,46 @@ test('UDP is independent of MQTT host, passes validated snapshot, and distinguis
     assert.equal(video.udpRuntimePhase.value, 'streaming')
     assert.match(video.udpRuntimeLabel.value, /有画面/)
 
+    // A frozen decoder retains its dimensions. Incoming bytes alone cannot prove live video.
+    const stale = Date.now() - 4500
+    statsCallback({ fps: 0, stats: { lastFrameTime: stale, receivedFrames: 30, totalBytes: 190000 } })
+    assert.equal(video.udpRuntimePhase.value, 'stalled')
+    assert.match(video.udpRuntimeLabel.value, /中断/)
+    statsCallback({ fps: 30, stats: { lastFrameTime: Date.now(), receivedFrames: 31 } })
+    assert.equal(video.udpRuntimePhase.value, 'streaming')
+
+    // Simulate late IPC completion after a new stream has already started.
+    const backend = globalThis.window.api.udpStream
+    const stopOriginal = backend.stop
+    let finishStop
+    backend.stop = () => new Promise(resolve => { finishStop = resolve })
+    const stopping = video.stopUdpStream()
+    backend.stop = stopOriginal
+    await video.startUdpWithSnapshot(snapRes.snapshot)
+    finishStop({ success: true })
+    await stopping
+    assert.equal(video.udpRuntimePhase.value, 'listening')
+    assert.equal(video.activeUdpSnapshot.value.port, 3348)
+    assert.equal(video.wasConnected.value, true)
+
     // Runtime start error -> error phase with displayable reason, while saved config stays intact
     await video.stopUdpStream()
+    assert.equal(video.wasConnected.value, false)
+    assert.equal(video.udpStats.value.receivedFrames, 0)
+    assert.equal(video.udpStats.value.lastFrameTime, 0)
+    assert.equal(video.activeUdpSnapshot.value, null)
+    assert.equal(video.udpRuntimePhase.value, 'idle')
     shouldFailStart = true
     await video.startUdpWithSnapshot(snapRes.snapshot)
     assert.equal(video.udpRuntimePhase.value, 'error')
     assert.match(video.udpRuntimeLabel.value, /运行错误/)
     assert.match(video.udpLastError.value, /端口已被占用/)
+    shouldFailStart = false
+    backend.getStatus = async () => ({ running: false })
+    await video.startUdpWithSnapshot(snapRes.snapshot)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(video.udpRuntimePhase.value, 'error')
+    assert.match(video.udpLastError.value, /接收已停止/)
     assert.equal(setupStore.savedConfig.common.udp.port, 3348)
     assert.equal(setupStore.savedConfig.common.udp.sourceHost, '192.168.88.50')
   } finally {

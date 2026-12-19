@@ -235,6 +235,50 @@ async fn stop_internal(state: &UdpBridgeState) -> Result<bool, String> {
     Ok(true)
 }
 
+fn create_receiver_socket() -> std::io::Result<Socket> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    // Windows otherwise allows 0.0.0.0 to bind over an existing interface-specific
+    // listener, which receives the packets intended for the cockpit.
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            setsockopt, WSAGetLastError, SOCKET_ERROR, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+        };
+        let enabled: i32 = 1;
+        // SAFETY: socket owns a valid handle and the i32 lives through the synchronous call.
+        let result = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                std::ptr::addr_of!(enabled).cast(),
+                std::mem::size_of_val(&enabled) as i32,
+            )
+        };
+        if result == SOCKET_ERROR {
+            // SAFETY: reads the error code for this thread's last Winsock call.
+            return Err(std::io::Error::from_raw_os_error(unsafe {
+                WSAGetLastError()
+            }));
+        }
+    }
+    Ok(socket)
+}
+
+#[test]
+fn wildcard_video_listener_cannot_steal_a_bound_interface_port() {
+    let existing = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = std::net::SocketAddr::from(([0, 0, 0, 0], existing.local_addr().unwrap().port()));
+    let socket = create_receiver_socket().unwrap();
+    assert!(socket.bind(&address.into()).is_err());
+    drop(existing);
+    create_receiver_socket()
+        .unwrap()
+        .bind(&address.into())
+        .unwrap();
+}
+
 #[tauri::command]
 pub async fn udp_stream_start(
     app: AppHandle,
@@ -268,8 +312,8 @@ pub async fn udp_stream_start(
     let bind_addr = format!("{}:{}", config.host, config.port);
 
     // ---------- socket2: OS-level buffer tuning ----------
-    let socket2 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-        .map_err(|e| format!("Failed to create socket: {}", e))?;
+    let socket2 =
+        create_receiver_socket().map_err(|e| format!("Failed to create socket: {}", e))?;
 
     // Set receive buffer BEFORE bind. In a low-latency video path, a very large
     // kernel buffer hides packet loss by queueing stale frames, so respect the
@@ -293,15 +337,17 @@ pub async fn udp_stream_start(
         "SO_RCVBUF tuning"
     );
 
-    socket2.set_reuse_address(true).ok();
     socket2.set_nonblocking(true).map_err(|e| e.to_string())?;
 
     let addr: std::net::SocketAddr = bind_addr
         .parse()
         .map_err(|e| format!("Invalid bind address '{}': {}", bind_addr, e))?;
-    socket2
-        .bind(&addr.into())
-        .map_err(|e| format!("Failed to bind {}: {}", bind_addr, e))?;
+    socket2.bind(&addr.into()).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AddrInUse => {
+            format!("UDP 端口已被占用（{bind_addr}），请检查其他接收程序")
+        }
+        _ => format!("无法监听 UDP {bind_addr}（{e}）"),
+    })?;
 
     let std_socket: std::net::UdpSocket = socket2.into();
     let socket = UdpSocket::from_std(std_socket)
@@ -419,7 +465,12 @@ pub async fn udp_stream_stop(state: tauri::State<'_, UdpBridgeState>) -> Result<
 pub async fn udp_stream_get_status(
     state: tauri::State<'_, UdpBridgeState>,
 ) -> Result<serde_json::Value, String> {
-    let running = state.running_task.lock().unwrap().is_some();
+    let running = state
+        .running_task
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|task| !task.is_finished());
     let stats = state.stats.snapshot();
     let mjpeg_stream_url = state.mjpeg_stream_url.lock().unwrap().clone();
     Ok(serde_json::json!({

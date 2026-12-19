@@ -27,7 +27,7 @@ const SCHEME_REGEX = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//
 const HOSTNAME_LABEL_REGEX = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/
 const NUMERIC_DOTS_REGEX = /^[0-9.]+$/
 
-function isValidIpv4(value: string): boolean {
+export function isValidIpv4(value: string): boolean {
   const parts = value.split('.')
   if (parts.length !== 4) return false
   for (const part of parts) {

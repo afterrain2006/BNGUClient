@@ -88,6 +88,71 @@ test('wizard step order is fixed and fresh install does not auto-connect MQTT un
   assert.ok(setup.mqttConnectMissingPreconditions.value.length > 0)
 })
 
+test('failed writes preserve the saved configuration and the editable draft', () => {
+  const storage = createMemoryStorage()
+  const ruleManager = createCompetitionRuleManager({ storage, persistLegacyKeys: false })
+  const setup = createSetupConfigStore({ storage, ruleManager })
+  setup.updateRuleField('roleKey', 'heavy-1')
+  setup.updateMqttPort(1884)
+  assert.equal(setup.saveDraftOffline().ok, true)
+  const original = storage.getItem(SETUP_CONFIG_STORAGE_KEY)
+  const save = storage.setItem
+  storage.setItem = () => { throw new Error('quota exceeded') }
+  setup.updateMqttPort(1885)
+  assert.equal(setup.saveDraftOffline().ok, false)
+  assert.equal(setup.confirmConfig().ok, false)
+  assert.equal(setup.savedConfig.common.mqtt.port, 1884)
+  assert.equal(setup.draft.common.mqtt.port, 1885)
+  assert.equal(setup.hasUnsavedChanges.value, true)
+  assert.equal(setup.shouldAutoConnectMqttOnStartup.value, false)
+  assert.equal(storage.getItem(SETUP_CONFIG_STORAGE_KEY), original)
+  storage.setItem = save
+  assert.equal(setup.confirmConfig().ok, true)
+  assert.equal(JSON.parse(storage.getItem(SETUP_CONFIG_STORAGE_KEY)).common.mqtt.port, 1885)
+})
+
+test('restricted storage keeps the wizard usable without claiming a successful save', () => {
+  const broken = { ...createMemoryStorage(), getItem() { throw new Error('access denied') } }
+  for (const storage of [broken, null]) {
+    const ruleManager = createCompetitionRuleManager({ storage, persistLegacyKeys: false })
+    const setup = createSetupConfigStore({ storage, ruleManager })
+    assert.equal(setup.shouldAutoConnectMqttOnStartup.value, false)
+    assert.equal(setup.saveDraftOffline().ok, false)
+    assert.ok(setup.recoveryNotices.value.some(n => n.code === 'storage-unavailable'))
+  }
+})
+
+test('damaged saved endpoint, identity or confirmation cannot silently select a connection', () => {
+  const storage = createMemoryStorage()
+  const fresh = () => createSetupConfigStore({ storage,
+    ruleManager: createCompetitionRuleManager({ storage, persistLegacyKeys: false }) })
+  const setup = fresh()
+  setup.updateRuleField('roleKey', 'heavy-1')
+  setup.updateMqttPort(1885)
+  assert.equal(setup.confirmConfig().ok, true)
+  const good = storage.getItem(SETUP_CONFIG_STORAGE_KEY)
+  for (const mutate of [
+    cfg => { cfg.common.mqtt = {} },
+    cfg => { cfg.common.mqtt.port = 3333 },
+    cfg => { cfg.common.mqtt.host = '192.168.0.5' },
+    cfg => { cfg.confirmed = 'false' },
+    cfg => { cfg.byRule.rm2027.team = 'blue' },
+    cfg => { delete cfg.byRule.rm2027.confirmedPosition }
+  ]) {
+    const cfg = JSON.parse(good)
+    mutate(cfg)
+    storage.setItem(SETUP_CONFIG_STORAGE_KEY, JSON.stringify(cfg))
+    const restored = fresh()
+    assert.equal(restored.shouldAutoConnectMqttOnStartup.value, false, String(mutate))
+    assert.equal(restored.savedConfig.confirmed, false)
+  }
+  storage.setItem(SETUP_CONFIG_STORAGE_KEY, good)
+  const valid = fresh()
+  assert.equal(valid.shouldAutoConnectMqttOnStartup.value, true)
+  valid.updateMqttHost('10.0.0.7')
+  assert.equal(valid.shouldAutoConnectMqttOnStartup.value, false)
+})
+
 test('legacy migration restores rule, valid positions, and preferences while keeping original keys and requiring manual confirmation', () => {
   const legacyRuleRaw = JSON.stringify({ ruleId: 'rm2026' })
   const legacyPosRaw = JSON.stringify({
@@ -281,6 +346,10 @@ test('switching season preserves common MQTT/UDP/display, isolates per-rule iden
 test('UDP validation produces immutable snapshot, rejects invalid config, and useCockpitVideo uses snapshot and reports distinct runtime phases', async () => {
   assert.equal(resolveUdpSnapshot({ port: 0 }).ok, false)
   assert.equal(resolveUdpSnapshot({ sourceHost: 'bad host' }).ok, false)
+  for (const addr of ['localhost', 'video.local', '::1', 'fe80::1']) {
+    assert.equal(resolveUdpSnapshot({ sourceHost: addr }).ok, false, addr)
+    assert.equal(resolveUdpSnapshot({ host: addr }).ok, false, addr)
+  }
   assert.equal(resolveUdpSnapshot({ codec: 'mjpeg', renderer: 'native' }).ok, false)
 
   const snapRes = resolveUdpSnapshot({

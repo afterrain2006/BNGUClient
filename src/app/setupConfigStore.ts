@@ -60,6 +60,7 @@ export const WIZARD_STEPS: ReadonlyArray<{
 
 export type RecoveryNoticeCode =
   | 'migrated'
+  | 'storage-unavailable'
   | 'corrupted-json'
   | 'invalid-version'
   | 'invalid-rule'
@@ -375,6 +376,7 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
   // Runtime-only secret: never written to localStorage
   const runtimeMqttPassword = ref('')
   let preservedCorruptedRaw: string | null = null
+  let storageReadFailed = false
 
   const createEmptyPersisted = (): PersistedSetupConfigV1 => {
     const byRule: Record<string, PersistedRuleConfig> = {}
@@ -622,7 +624,9 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
               ? rawMqtt.port
               : undefined
         })
-        if (mqttRes.ok) {
+        const url = parseMqttBrokerUrl(rawMqtt.brokerUrl, mqttRes.ok ? mqttRes.port : undefined)
+        if (mqttRes.ok && url.ok && typeof rawMqtt.host === 'string' && rawMqtt.port !== undefined &&
+            mqttRes.host === url.host && mqttRes.port === url.port) {
           base.common.mqtt = {
             host: mqttRes.host,
             port: mqttRes.port,
@@ -634,7 +638,7 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
           notices.push({
             code: 'invalid-mqtt-endpoint',
             severity: 'error',
-            message: `已保存的 MQTT 端点无效（${mqttRes.error}），未自动回退到本机，请修正后重新确认。`
+            message: `已保存的 MQTT 端点无效（${mqttRes.ok ? '主机、端口和服务器地址缺失或不一致' : mqttRes.error}），请修正后重新确认。`
           })
           draftOverrides = {
             ...(draftOverrides ?? {}),
@@ -752,7 +756,7 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
           ruleObj.confirmedPosition,
           ruleManager.registry
         )
-        if (checked) {
+        if (checked && checked.team === ruleObj.team && checked.roleKey === rawRoleKey) {
           confirmedPosition = checked
           validRoleKey = checked.roleKey
         } else {
@@ -765,6 +769,15 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
           })
         }
       } else if (rawRoleKey) {
+        if (obj.confirmed === true && rule.id === base.activeRuleId) {
+          hadRecovery = true
+          notices.push({
+            code: 'invalid-operator-position',
+            severity: 'warning',
+            ruleId: rule.id,
+            message: '缺少已确认的操控位置，请在步骤 2 核对阵营和岗位后重新确认。'
+          })
+        }
         const derived = deriveOperatorIdentityFromSlots(
           team,
           rawRoleKey,
@@ -797,9 +810,14 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
       }
     }
 
+    if (typeof obj.confirmed !== 'boolean') {
+      hadRecovery = true
+      notices.push({ code: 'missing-fields', severity: 'warning', message: '确认状态无效，请核对配置后重新确认。' })
+    }
     const activeRulePosValid = Boolean(base.byRule[base.activeRuleId]?.confirmedPosition)
     const activeRuleConfirmed =
-      Boolean(obj.confirmed) &&
+      !hadRecovery &&
+      obj.confirmed === true &&
       obj.confirmedRuleId === base.activeRuleId &&
       activeRulePosValid &&
       !draftOverrides?.mqtt
@@ -847,9 +865,9 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
     draft.byRule = nextDraft.byRule
   }
 
-  function writePersistedToStorage(payload: PersistedSetupConfigV1): void {
+  function writePersistedToStorage(payload: PersistedSetupConfigV1): string | null {
     const storage = getStorage()
-    if (!storage) return
+    if (!storage || storageReadFailed) return '本地存储不可用，请检查程序目录的写入权限并重新启动。'
     try {
       if (preservedCorruptedRaw !== null) {
         storage.setItem(SETUP_CONFIG_RAW_BACKUP_KEY, preservedCorruptedRaw)
@@ -857,8 +875,9 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
       }
       const clean = sanitizeForPersistence(payload, ruleManager.registry)
       storage.setItem(SETUP_CONFIG_STORAGE_KEY, JSON.stringify(clean))
-    } catch (error) {
-      console.warn('[SetupConfigStore] Failed to persist setup config:', error)
+      return null
+    } catch {
+      return '本地配置写入失败，草稿已保留。请检查磁盘空间和程序目录的写入权限。'
     }
   }
 
@@ -868,16 +887,27 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
     const notices: RecoveryNotice[] = []
     const storage = getStorage()
 
-    if (!storage) {
+    storageReadFailed = false
+    let rawV1: string | null
+    let migrated: ReturnType<typeof migrateLegacyStorage> | undefined
+    try {
+      if (!storage) throw new Error('Storage unavailable')
+      rawV1 = storage.getItem(SETUP_CONFIG_STORAGE_KEY)
+      if (rawV1 === null) migrated = migrateLegacyStorage(storage, notices)
+    } catch {
+      storageReadFailed = true
       const fresh = createEmptyPersisted()
       assignPersistedToReactive(fresh)
-      loadSource.value = 'fresh'
-      recoveryNotices.value = notices
+      loadSource.value = 'recovered'
+      recoveryNotices.value = [{
+        code: 'storage-unavailable',
+        severity: 'error',
+        message: '无法读取本地配置，已暂停自动连接和保存。可在步骤 3、4 手动连接，请检查程序目录权限。'
+      }]
       applyRuleManagerFromConfig(fresh)
       return
     }
 
-    const rawV1 = storage.getItem(SETUP_CONFIG_STORAGE_KEY)
     if (rawV1 !== null) {
       const parsed = parsePersistedV1(rawV1, notices)
       assignPersistedToReactive(parsed.persisted, parsed.draftOverrides)
@@ -887,14 +917,15 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
       return
     }
 
-    const migrated = migrateLegacyStorage(storage, notices)
+    if (!migrated) return
     assignPersistedToReactive(migrated.config)
     loadSource.value = migrated.migrated ? 'migrated' : 'fresh'
     recoveryNotices.value = notices
     applyRuleManagerFromConfig(migrated.config)
     if (migrated.migrated) {
       // Save v1 migrated record while keeping ALL original legacy keys untouched!
-      writePersistedToStorage(migrated.config)
+      const error = writePersistedToStorage(migrated.config)
+      if (error) notices.push({ code: 'storage-unavailable', severity: 'warning', message: error })
     }
   }
 
@@ -947,10 +978,10 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
     if (!mqttPortValidation.value.ok) return mqttPortValidation.value
     const urlRes = parseMqttBrokerUrl(draft.common.mqtt.brokerUrl, draft.common.mqtt.port)
     if (!urlRes.ok) return urlRes
-    return resolveMqttEndpoint({
-      brokerUrl: draft.common.mqtt.brokerUrl,
-      port: draft.common.mqtt.port
-    })
+    if (urlRes.host !== mqttHostValidation.value.host || urlRes.port !== mqttPortValidation.value.port) {
+      return { ok: false as const, error: '主机、端口与服务器地址不一致，请重新填写服务器地址。' }
+    }
+    return urlRes
   })
 
   const udpValidation = computed(() =>
@@ -1063,6 +1094,9 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
   const shouldAutoConnectMqttOnStartup = computed(
     () =>
       loadSource.value === 'persisted-v1' &&
+      !isMqttDirty.value &&
+      !isIdentityDirty.value &&
+      !isRuleDirty.value &&
       savedConfig.confirmed &&
       savedConfig.confirmedRuleId === savedConfig.activeRuleId &&
       Boolean(savedConfig.byRule[savedConfig.activeRuleId]?.confirmedPosition) &&
@@ -1252,6 +1286,7 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
   }
 
   function updateMqttHost(rawHost: string): void {
+    if (rawHost !== draft.common.mqtt.host) runtimeMqttPassword.value = ''
     draft.common.mqtt.host = rawHost
     const hostRes = validateMqttHost(rawHost)
     const portRes = validateMqttPort(draft.common.mqtt.port)
@@ -1262,6 +1297,7 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
   }
 
   function updateMqttPort(rawPort: number | string): void {
+    if (String(rawPort) !== String(draft.common.mqtt.port)) runtimeMqttPassword.value = ''
     draft.common.mqtt.port = rawPort
     const portRes = validateMqttPort(rawPort)
     const hostRes = validateMqttHost(draft.common.mqtt.host)
@@ -1271,6 +1307,7 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
   }
 
   function updateMqttBrokerUrl(rawUrl: string): void {
+    if (rawUrl !== draft.common.mqtt.brokerUrl) runtimeMqttPassword.value = ''
     draft.common.mqtt.brokerUrl = rawUrl
     const parsed = parseMqttBrokerUrl(rawUrl, draft.common.mqtt.port)
     if (parsed.ok) {
@@ -1280,6 +1317,7 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
   }
 
   function updateMqttUsername(username: string): void {
+    if (username !== draft.common.mqtt.username) runtimeMqttPassword.value = ''
     draft.common.mqtt.username = username
   }
 
@@ -1414,22 +1452,26 @@ export function createSetupConfigStore(options: CreateSetupConfigStoreOptions = 
   function saveDraftOffline(): { ok: true } | { ok: false; error: string } {
     const built = buildPersistedSnapshot(false)
     if (!built.ok) return built
+    const error = writePersistedToStorage(built.persisted)
+    if (error) return { ok: false, error }
     assignPersistedToReactive(built.persisted)
-    writePersistedToStorage(built.persisted)
+    loadSource.value = 'persisted-v1'
     return { ok: true }
   }
 
   function confirmConfig(): { ok: true } | { ok: false; error: string } {
     const built = buildPersistedSnapshot(true)
     if (!built.ok) return built
+    const error = writePersistedToStorage(built.persisted)
+    if (error) return { ok: false, error }
     assignPersistedToReactive(built.persisted)
-    writePersistedToStorage(built.persisted)
     loadSource.value = 'persisted-v1'
     return { ok: true }
   }
 
   function discardDraftChanges(): void {
     configEpoch.value += 1
+    if (isMqttDirty.value) runtimeMqttPassword.value = ''
     assignPersistedToReactive(savedConfig)
     applyRuleManagerFromConfig(savedConfig)
   }

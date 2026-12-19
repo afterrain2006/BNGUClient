@@ -272,3 +272,34 @@ impl Drop for NativeDecoder {
         }
     }
 }
+
+#[test]
+fn builtin_decoder_reads_the_synthetic_video_without_ffmpeg() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tools/rm2026-mock-server/assets/test.h265");
+    let data = std::fs::read(path).expect("bundled synthetic HEVC fixture");
+    let boundaries: Vec<_> = data
+        .windows(5)
+        .enumerate()
+        .filter(|(_, unit)| unit[..4] == [0, 0, 0, 1] && (unit[4] >> 1) & 0x3f == 35)
+        .map(|(offset, _)| offset)
+        .take(32)
+        .collect();
+    assert!(boundaries.len() > 24);
+    let mut decoder = NativeDecoder::new().unwrap();
+    let mut frames = 0;
+    for (i, pair) in boundaries.windows(2).enumerate() {
+        let start = if i == 0 { 0 } else { pair[0] };
+        if let Some(frame) = decoder.decode_to_yuv(&data[start..pair[1]]).unwrap() {
+            assert_eq!(
+                frame.data.len(),
+                YuvFrame::expected_size(frame.width, frame.height)
+            );
+            frames += 1;
+        }
+    }
+    assert!(
+        frames > 1,
+        "the built-in decoder must keep producing frames"
+    );
+}

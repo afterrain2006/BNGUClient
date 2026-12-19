@@ -27,7 +27,7 @@ import { useCockpitInput } from '@/ui/cockpit/useCockpitInput'
 import { useCockpitHud } from '@/ui/hud/useCockpitHud'
 import RobotActionHint from '@/ui/control/RobotActionHint.vue'
 import type { RobotConfigFile, RobotConfigResult } from '@/config/robot-config'
-import type { ValidatedUdpSnapshot } from '@/communication/udp/udpEndpoint'
+import { sameUdpSnapshot, type ValidatedUdpSnapshot } from '@/communication/udp/udpEndpoint'
 
 // 导入 Pinia Store、配置向导 Store 与会话控制器
 import { useDashboardStore } from '@/state'
@@ -419,10 +419,12 @@ function handleStopUdp(): void {
 
 function handleConfirmAndConnect(): void {
   const udpRes = setupConfigStore.buildValidatedUdpSnapshot()
-  if (udpRes.ok) {
+  if (udpRes.ok && (udpRuntimePhase.value !== 'streaming' ||
+      !sameUdpSnapshot(cockpitVideo.activeUdpSnapshot.value, udpRes.snapshot))) {
     void startUdpWithSnapshot(udpRes.snapshot)
   }
-  if (setupConfigStore.canConnectMqtt.value) {
+  if (setupConfigStore.canConnectMqtt.value &&
+      (mqttStatus.value === 'disconnected' || mqttStatus.value === 'error')) {
     void connectMqtt({ reason: 'wizard-confirm' })
   }
 }
@@ -542,7 +544,7 @@ onMounted(async () => {
   try {
     if (window.api?.getRobotConfig) {
       const cfg = await window.api.getRobotConfig()
-      if (isUnmounted || !setupConfigStore.isConfigEpochCurrent(mountEpoch)) return
+      if (isUnmounted) return
       robotConfig.value = cfg
       console.log('[Dashboard] 机器人配置加载成功:', robotConfig.value)
     }
@@ -588,7 +590,7 @@ onMounted(async () => {
     setupConfigStore.shouldAutoConnectMqttOnStartup.value &&
     window.api?.mqtt &&
     !mqttAutoConnectAttempted &&
-    mqttStatus.value !== 'connected'
+    mqttStatus.value === 'disconnected'
   ) {
     mqttAutoConnectAttempted = true
     void connectMqtt({ auto: true })
@@ -660,6 +662,7 @@ onDeactivated(() => {
       :udp-runtime-phase="udpRuntimePhase"
       :udp-runtime-label="udpRuntimeLabel"
       :udp-last-error="udpLastError"
+      :active-udp-snapshot="cockpitVideo.activeUdpSnapshot.value"
       :mqtt-active-client-id="mqttActiveClientId"
       :toggle-wizard-key-label="viewportHotkeyLabels.toggleSettings"
       @close="isSettingsVisible = false"
@@ -721,7 +724,7 @@ onDeactivated(() => {
     <!-- 二、机器人键鼠操控与特殊动作输入层 -->
     <div v-if="isControlBarVisible" class="cockpit-control" :class="{ captured: isMouseCaptured }">
       <button
-        :disabled="!connectionStore.connected || mqttTeardownInProgress || isMouseCaptured"
+        :disabled="!connectionStore.sessionReady || mqttTeardownInProgress || isMouseCaptured"
         @click="armControl"
       >
         {{ isMouseCaptured ? '键鼠控制已启用' : '启用键鼠控制' }}
@@ -729,9 +732,13 @@ onDeactivated(() => {
       <span>{{
         isMouseCaptured
           ? 'Esc 自定义设置 / 按住 Backspace 临时释放'
-          : connectionStore.connected
-            ? '返回视野后需手动启用'
-            : '请先建立 MQTT 连接'
+          : !connectionStore.connected
+            ? '请先建立 MQTT 连接'
+            : connectionStore.ruleListenerStatus === 'error'
+              ? '规则监听失败，请在连接向导第 3 步重试'
+              : connectionStore.sessionReady
+                ? '返回视野后需手动启用'
+                : '等待规则监听就绪'
       }}</span>
     </div>
     <RoboControl

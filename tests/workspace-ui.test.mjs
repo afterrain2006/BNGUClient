@@ -252,7 +252,7 @@ test('CockpitViewport stays mounted and useCockpitVideo guards against stale sta
         },
         start: () => new Promise(resolve => { resolveSlowUdpStart = resolve }),
         stop: async () => { udpStopCalls += 1; return { success: true } },
-        getStatus: async () => ({ running: false })
+        getStatus: async () => ({ running: true })
       }
     }
   }
@@ -392,6 +392,7 @@ test('SetupWizardDialog and Settings emit connection intents and useCockpitInput
   const origDisconnect = mqttAdapter.disconnect
   const origGetStatus = mqttAdapter.getStatus
   const origOnMessage = mqttAdapter.onMessage
+  const origOnStatus = mqttAdapter.onStatus
   const origPublishRaw = mqttAdapter.publishRaw
 
   mqttAdapter.connect = async (opts) => {
@@ -411,6 +412,7 @@ test('SetupWizardDialog and Settings emit connection intents and useCockpitInput
     sessionId: mqttRevision
   })
   mqttAdapter.onMessage = async () => () => {}
+  mqttAdapter.onStatus = async () => () => {}
   mqttAdapter.publishRaw = async () => true
 
   const stopConnSync = mqttSessionController.onConnectionStateChange(snapshot => {
@@ -433,6 +435,8 @@ test('SetupWizardDialog and Settings emit connection intents and useCockpitInput
     competitionRuleManager.selectOperatorPosition('red', slot.roleKey)
     const connectRes = await mqttSessionController.connect({ brokerUrl: 'mqtt://127.0.0.1:3333', port: 3333 })
     assert.equal(connectRes.success, true)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(mqttSessionController.state.sessionReady, true)
     assert.equal(connectionStore.connected, true)
     assert.equal(input.controlArmed.value, false)
 
@@ -520,6 +524,7 @@ test('SetupWizardDialog and Settings emit connection intents and useCockpitInput
     mqttAdapter.disconnect = origDisconnect
     mqttAdapter.getStatus = origGetStatus
     mqttAdapter.onMessage = origOnMessage
+    mqttAdapter.onStatus = origOnStatus
     mqttAdapter.publishRaw = origPublishRaw
     stopScope()
     delete globalThis.window

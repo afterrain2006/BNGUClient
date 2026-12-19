@@ -119,6 +119,35 @@ function createMemoryStorage() {
   }
 }
 
+test('a new connection revision replaces the old listener even if a disconnect event was lost', async () => {
+  for (const ruleId of ['rm2026', 'rm2027']) {
+    const manager = createCompetitionRuleManager({ storage: createMemoryStorage() })
+    manager.selectCompetitionRule(ruleId)
+    manager.selectOperatorPosition('red', 'infantry-3')
+    const stamps = []
+    let stopped = 0
+    const controller = createMqttSessionController({
+      ruleManager: manager,
+      transport: {
+        async connect() { return true },
+        async getStatus() { return { ...status(10, true, '3'), sessionId: 5 } },
+        async disconnect() { return true }
+      },
+      async startRule(_, stamp) { stamps.push(stamp); return () => { stopped++ } }
+    })
+    try {
+      assert.equal((await controller.connect()).success, true)
+      assert.equal(controller.armControl(), true)
+      controller.reconcileStatus({ ...status(12, true, '3'), sessionId: 5 })
+      assert.equal(controller.state.controlArmed, false)
+      await new Promise(resolve => setImmediate(resolve))
+      assert.deepEqual(stamps.map(s => s.connectionRevision), [10, 12])
+      assert.equal(stopped, 1)
+      assert.equal(controller.state.sessionReady, true)
+    } finally { controller.dispose() }
+  }
+})
+
 test('rule listener failure separates MQTT transport from listener readiness, recovers on retry, and unbinds late old registrations', async () => {
   setActivePinia(createPinia())
   const connectionStore = useConnectionStore()
@@ -206,6 +235,7 @@ test('rule listener failure separates MQTT transport from listener readiness, re
     assert.equal(connectionStore.ruleListenerStatus, 'error')
     assert.equal(connectionStore.ruleListenerError, 'IPC listener permission denied')
     assert.equal(connectionStore.sessionReady, false)
+    assert.equal(controller.armControl(), false, 'transport alone must not enable control')
 
     // 2. Retry #1 hangs (delayed registration), then Retry #2 succeeds immediately
     const hangingAttempt = deferred()
@@ -217,6 +247,7 @@ test('rule listener failure separates MQTT transport from listener readiness, re
       return hangingAttempt.promise
     }
     const firstRetryPromise = controller.retryRuleListener()
+    assert.equal(controller.armControl(), false, 'registration is still pending')
     assert.equal(controller.state.ruleListenerStatus, 'registering')
     assert.equal(controller.state.sessionReady, false)
     assert.equal(connectionStore.connected, true)
@@ -255,11 +286,13 @@ test('rule listener failure separates MQTT transport from listener readiness, re
 
     // 4. Late rejection from another superseded attempt must NOT overwrite ready state
     const failingOldAttempt = deferred()
+    assert.equal(controller.armControl(), true)
     startRuleHandler = (rule, connection) => {
       registrationAttempts.push({ rule, connection, mode: 'late-reject' })
       return failingOldAttempt.promise
     }
     const supersededPromise = controller.retryRuleListener()
+    assert.equal(controller.state.controlArmed, false, 'listener replacement must release control')
     startRuleHandler = async (rule, connection) => {
       registrationAttempts.push({ rule, connection, mode: 'success-2' })
       return () => {}
@@ -268,6 +301,7 @@ test('rule listener failure separates MQTT transport from listener readiness, re
     assert.equal(controller.state.ruleListenerStatus, 'ready')
     failingOldAttempt.reject(new Error('stale rejection'))
     assert.equal(await supersededPromise, false)
+    assert.equal(controller.state.controlArmed, false, 'a retry cannot rearm control')
     assert.equal(controller.state.ruleListenerStatus, 'ready')
     assert.equal(controller.state.ruleListenerError, '')
   } finally {

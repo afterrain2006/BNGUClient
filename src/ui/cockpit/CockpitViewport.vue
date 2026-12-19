@@ -221,13 +221,21 @@ const showUdpWaitStats = computed(() => {
     <div v-if="!video.wasConnected.value" class="cockpit-standby">
       <span class="standby-reticle">+</span>
       <h1>等待图传接入</h1>
-      <p>{{ video.isConnecting.value ? video.videoStatus.value : '在连接向导中配置并启动 UDP 视频图传。' }}</p>
+      <p v-if="video.udpRuntimePhase.value === 'error'" role="alert">{{ video.udpLastError.value }}</p>
+      <p v-else>{{ video.isConnecting.value ? video.videoStatus.value : '在连接向导中配置并启动 UDP 视频图传。' }}</p>
       <button :disabled="video.isConnecting.value" @click="emit('open-settings', 'udp')">
         {{ video.isConnecting.value ? '正在连接…' : '打开连接向导' }}
       </button>
     </div>
-    <div v-else-if="video.videoStatus.value" class="video-status-overlay">
-      {{ video.videoStatus.value }}
+    <div
+      v-else-if="video.udpRuntimePhase.value === 'stalled' || video.videoStatus.value"
+      class="video-status-overlay"
+      :class="{ 'video-alert': video.udpRuntimePhase.value === 'stalled' || video.udpRuntimePhase.value === 'error' }"
+    >
+      <strong v-if="video.udpRuntimePhase.value === 'stalled'" role="alert">
+        图传中断 · 当前为旧画面，请检查连接向导第 4 步
+      </strong>
+      <template v-else>{{ video.videoStatus.value }}</template>
       <small v-if="showUdpWaitStats" class="udp-wait-stats">
         已接收 {{ ((video.udpStats.value.totalBytes ?? 0) / 1024 / 1024).toFixed(2) }} MB ·
         已输出 {{ video.udpStats.value.receivedFrames }} 帧 ·
@@ -528,6 +536,15 @@ const showUdpWaitStats = computed(() => {
   background: rgba(0, 0, 0, 0.2);
   padding: 8px 16px;
   border-radius: 8px;
+}
+
+.video-status-overlay.video-alert {
+  z-index: 60;
+  max-width: 85%;
+  background: rgba(62, 19, 12, 0.95);
+  border: 2px solid #ff9a66;
+  color: #fff3e5;
+  pointer-events: none;
 }
 
 .udp-wait-stats {

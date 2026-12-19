@@ -337,12 +337,14 @@ export function useCockpitVideo() {
     const height = udpStats.value.outputHeight ?? 0
     return width > 0 && height > 0 ? `${width}x${height}` : '等待分辨率'
   })
+  const udpCheckTime = ref(Date.now())
   const udpRuntimePhase = computed<UdpRuntimePhase>(() =>
     deriveUdpRuntimePhase({
       udpStreamStatus: udpStreamStatus.value,
       udpStats: udpStats.value,
       videoSize: videoSize.value,
-      videoStatus: videoStatus.value
+      videoStatus: videoStatus.value,
+      nowMs: udpCheckTime.value
     })
   )
   const udpRuntimeLabel = computed(() => formatUdpRuntimePhaseLabel(udpRuntimePhase.value))
@@ -590,12 +592,12 @@ export function useCockpitVideo() {
     benchmarkAnimation = requestAnimFrame(sample)
   }
 
-  function resetUdpStatsForNewStream(timestamp = Date.now()): void {
+  function resetUdpStatsForNewStream(): void {
     udpStats.value = {
       receivedFrames: 0,
       fps: 0,
       bitrate: 0,
-      lastFrameTime: timestamp,
+      lastFrameTime: 0,
       totalBytes: 0,
       droppedFrames: 0,
       droppedOldFrames: 0,
@@ -655,7 +657,11 @@ export function useCockpitVideo() {
     const outputHeight = pickPositiveNumber(backendStats.outputHeight, previous.outputHeight ?? 0)
     const decodedWidth = pickPositiveNumber(backendStats.decodedWidth, previous.decodedWidth ?? 0)
     const decodedHeight = pickPositiveNumber(backendStats.decodedHeight, previous.decodedHeight ?? 0)
-    const lastFrameTime = pickPositiveNumber(backendStats.lastFrameTime, previous.lastFrameTime)
+    udpCheckTime.value = Date.now()
+    const lastFrameTime = pickPositiveNumber(
+      backendStats.lastFrameTime,
+      receivedFrames > previous.receivedFrames ? udpCheckTime.value : previous.lastFrameTime
+    )
     const hasOutput = outputWidth > 0 && outputHeight > 0
     const nextStats: UdpStats = {
       ...previous,
@@ -716,8 +722,10 @@ export function useCockpitVideo() {
   }
 
   async function pollUdpBackendStatus(generation: number): Promise<void> {
+    // Keep aging the last frame even when the backend stops emitting stats.
+    if (!isAttemptActive(generation)) return
+    udpCheckTime.value = Date.now()
     if (
-      !isAttemptActive(generation) ||
       udpStreamStatus.value !== 'connected' ||
       !globalThis.window?.api?.udpStream?.getStatus
     ) {
@@ -726,6 +734,13 @@ export function useCockpitVideo() {
     try {
       const status = await globalThis.window.api.udpStream.getStatus()
       if (!isAttemptActive(generation)) return
+      if (status?.running === false) {
+        udpLastError.value = 'UDP 接收已停止，请在连接向导第 4 步重新启动'
+        videoStatus.value = udpLastError.value
+        udpStreamStatus.value = 'error'
+        stopUdpStatsPoller()
+        return
+      }
       if (status?.stats) {
         applyUdpStatsPayload({ stats: status.stats }, generation)
       }
@@ -911,6 +926,7 @@ export function useCockpitVideo() {
     if (!activeStreamGeneration || !udpBackendMjpegActive.value) return
     const img = event.target as HTMLImageElement | null
     if (img?.naturalWidth && img?.naturalHeight) {
+      if (!udpStats.value.lastFrameTime) udpStats.value.lastFrameTime = Date.now()
       updateUdpOutputDimensions(img.naturalWidth, img.naturalHeight)
     }
     videoStatus.value = ''
@@ -1078,9 +1094,19 @@ export function useCockpitVideo() {
     if (!options.preserveGeneration) {
       operationGeneration += 1
       activeStreamGeneration = 0
+      isConnecting.value = false
+      wasConnected.value = false
+      activeVideoSource.value = null
+      activeUdpSnapshot.value = null
+      cameraStatus.value = '未连接'
+      videoStatus.value = ''
+      udpLastError.value = ''
+      resetUdpStatsForNewStream()
     }
 
     clearUdpTimersAndListeners()
+    udpStreamStatus.value = 'disconnected'
+    if (videoEl.value) videoEl.value.srcObject = null
 
     if (globalThis.window?.api?.udpStream) {
       try {
@@ -1090,16 +1116,6 @@ export function useCockpitVideo() {
       }
     }
 
-    if (videoEl.value) {
-      videoEl.value.srcObject = null
-    }
-
-    udpStreamStatus.value = 'disconnected'
-    if (!options.preserveGeneration) {
-      activeVideoSource.value = null
-      activeUdpSnapshot.value = null
-      cameraStatus.value = '未连接'
-    }
     console.log('[UDP] 视频流接收已停止')
   }
 
@@ -1131,6 +1147,15 @@ export function useCockpitVideo() {
 
     clearLocalMediaResources()
     clearUdpTimersAndListeners()
+    // Finish local cleanup before awaiting IPC. A new stream may start during stop().
+    udpStreamStatus.value = 'disconnected'
+    activeVideoSource.value = null
+    activeUdpSnapshot.value = null
+    if (hadUdpActivity) resetUdpStatsForNewStream()
+    if (!options.preserveWasConnected) {
+      wasConnected.value = false
+      cameraStatus.value = '未连接'
+    }
 
     if (hadUdpActivity && globalThis.window?.api?.udpStream) {
       try {
@@ -1138,14 +1163,6 @@ export function useCockpitVideo() {
       } catch (error) {
         console.error('[UDP] 停止失败:', error)
       }
-    }
-
-    udpStreamStatus.value = 'disconnected'
-    activeVideoSource.value = null
-
-    if (!options.preserveWasConnected) {
-      wasConnected.value = false
-      cameraStatus.value = '未连接'
     }
 
     console.log('[CockpitVideo] 视频资源已清理')
@@ -1321,7 +1338,7 @@ export function useCockpitVideo() {
       if (!isAttemptActive(generation)) {
         localFrameCleanup?.()
         localStatsCleanup?.()
-        if (activeStreamGeneration === 0 || activeVideoSource.value !== 'udp') {
+        if (activeStreamGeneration === 0) {
           try {
             await globalThis.window.api.udpStream.stop()
           } catch {
@@ -1405,7 +1422,7 @@ export function useCockpitVideo() {
       activeUdpSnapshot.value = null
       wasConnected.value = false
       udpStreamStatus.value = 'error'
-      udpLastError.value = error instanceof Error ? error.message : '未知错误'
+      udpLastError.value = error instanceof Error ? error.message : String(error || '未知错误')
       videoStatus.value = `UDP 错误: ${udpLastError.value}`
       console.error('[UDP] 启动异常:', error)
     }
@@ -1692,10 +1709,7 @@ export function useCockpitVideo() {
   }
 
   function deactivate(): void {
-    const previouslyConnected = wasConnected.value
-    void cleanup({ preserveGeneration: false, preserveWasConnected: true }).then(() => {
-      wasConnected.value = previouslyConnected
-    })
+    void cleanup({ preserveGeneration: false, preserveWasConnected: true })
   }
 
   function dispose(): void {

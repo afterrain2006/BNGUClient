@@ -9,7 +9,7 @@ import {
   setupConfigStore,
   type SetupConfigStore
 } from '@/app/setupConfigStore'
-import type { UdpRuntimePhase, ValidatedUdpSnapshot } from '@/communication/udp/udpEndpoint'
+import { sameUdpSnapshot, type UdpRuntimePhase, type ValidatedUdpSnapshot } from '@/communication/udp/udpEndpoint'
 import type { UdpCodecOption } from '@/ui/cockpit/useCockpitVideo'
 import RuleConfigSchemaRenderer from '@/ui/setup/RuleConfigSchemaRenderer.vue'
 import { useDashboardStore } from '@/state'
@@ -27,6 +27,7 @@ const props = withDefaults(
     udpRuntimePhase: UdpRuntimePhase
     udpRuntimeLabel: string
     udpLastError: string
+    activeUdpSnapshot?: ValidatedUdpSnapshot | null
     mqttActiveClientId: string | null
     toggleWizardKeyLabel?: string
   }>(),
@@ -53,10 +54,35 @@ const ruleManager = props.ruleManager ?? competitionRuleManager
 const store = useDashboardStore()
 const connectionStore = useConnectionStore()
 
-const { mqttStatus, mqttStats, udpStats } = storeToRefs(store)
+const { mqttStatus, udpStats } = storeToRefs(store)
 
 const activeStep = ref<WizardStepKey>(props.initialStep)
 const actionFeedback = ref<{ type: 'ok' | 'error' | 'info'; message: string } | null>(null)
+const diagnosticText = ref('')
+const copyFeedback = ref('')
+const sentSinceLaunch = ref<number | null>(null)
+
+// This counter belongs to the desktop backend and spans reconnects. Never
+// interpret a missing snapshot as zero or as an acknowledgement from a robot.
+watch(() => props.visible, (visible, _, onCleanup) => {
+  diagnosticText.value = ''
+  actionFeedback.value = null
+  sentSinceLaunch.value = null
+  if (!visible || !globalThis.window?.api?.mqtt?.getStats) return
+  let stopped = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  async function refresh(): Promise<void> {
+    try {
+      const stats = await window.api.mqtt.getStats()
+      if (!stopped) sentSinceLaunch.value = Number.isSafeInteger(stats?.messagesSent) ? stats.messagesSent : null
+    } catch {
+      if (!stopped) sentSinceLaunch.value = null
+    }
+    if (!stopped) timer = setTimeout(refresh, 1000)
+  }
+  onCleanup(() => { stopped = true; clearTimeout(timer) })
+  void refresh()
+}, { immediate: true })
 
 watch(
   () => props.initialStep,
@@ -107,6 +133,7 @@ const ruleListenerLabel = computed(() => {
 
 const savedStatusLabel = computed(() => {
   const savedRule = ruleManager.getRule(setup.savedConfig.activeRuleId)?.label ?? setup.savedConfig.activeRuleId
+  if (setup.loadSource.value === 'fresh') return '尚未保存'
   if (setup.savedConfig.confirmed) {
     return `已确认合法配置（${savedRule}）`
   }
@@ -126,7 +153,7 @@ const draftStatusLabel = computed(() => {
   if (setup.isConfirmedForCurrentDraft.value) {
     return '草稿与已确认配置一致'
   }
-  return '草稿已离线保存（尚未确认）'
+  return setup.loadSource.value === 'fresh' ? '默认配置（待确认）' : '当前配置待确认'
 })
 
 const mqttEndpointValid = computed(() => setup.mqttEndpointValidation.value.ok)
@@ -144,6 +171,42 @@ const mqttPortError = computed(() =>
 const canClickMqttConnect = computed(
   () => setup.canConnectMqtt.value && !mqttTeardownInProgress.value
 )
+
+const udpDraftChanged = computed(() => {
+  const active = props.activeUdpSnapshot
+  const draft = setup.udpValidation.value
+  if (!active) return false
+  if (!draft.ok) return true
+  return !sameUdpSnapshot(active, draft.snapshot)
+})
+
+async function copyDiagnostics(): Promise<void> {
+  const now = Date.now()
+  const age = (timestamp: number) =>
+    timestamp > 0 ? `${Math.max(0, (now - timestamp) / 1000).toFixed(1)} 秒前` : '暂无'
+  const endpoint = setup.mqttEndpointValidation.value
+  const active = props.activeUdpSnapshot
+  const udp = udpStats.value
+  const identity = setup.derivedOperatorIdentity.value
+  const draft = setup.udpValidation.value
+  // Keep a fixed allow-list. Never copy credentials, raw payloads or backend error text.
+  diagnosticText.value = [
+    `BNGUClient · ${new Date(now).toLocaleString()} · ${activeRule.value.label}`,
+    `操控位置 ${identity?.displayLabel ?? '未选'} · 查看 ${setup.activeRuleDraft.value.viewRobotName || '未选'} · 当前连接 ID ${props.mqttActiveClientId ?? '无'}`,
+    `MQTT 配置 ${endpoint.ok ? endpoint.brokerUrl : '无效'} · ${mqttTransportLabel.value} · 规则监听${ruleListenerLabel.value}`,
+    `本次连接接收 ${connectionStore.messagesReceived} 条 · 最后消息 ${age(connectionStore.lastMessageTime)} · 程序启动后累计提交 ${sentSinceLaunch.value ?? '未知'} 条`,
+    `UDP 草稿端口 ${draft.ok ? draft.snapshot.port : '无效'} · 运行端口 ${active?.port ?? '无'} · 实际来源过滤 ${active ? active.sourceHost || '不限' : '无'}`,
+    `${props.udpRuntimeLabel} · ${props.udpDecoderBackendLabel} · ${props.udpOutputResolutionLabel} · 最后输出 ${age(udp.lastFrameTime)}`,
+    `已收 ${udp.totalBytes ?? 0} 字节 · 已输出 ${udp.receivedFrames} 帧 · 丢弃 ${udp.droppedFrames ?? 0} · 错误 ${udp.errors ?? 0}`
+  ].join('\n')
+  copyFeedback.value = ''
+  try {
+    await navigator.clipboard.writeText(diagnosticText.value)
+    copyFeedback.value = '排障摘要已复制，可再次点击刷新。'
+  } catch {
+    copyFeedback.value = '请选中下方摘要，按 Ctrl+C 复制。'
+  }
+}
 
 function goToStep(step: WizardStepKey): void {
   activeStep.value = step
@@ -203,6 +266,7 @@ function handleMqttBrokerUrlInput(event: Event): void {
 
 function handleMqttUsernameInput(event: Event): void {
   setup.updateMqttUsername((event.target as HTMLInputElement).value)
+  mqttSessionController.markEndpointChanged('username')
 }
 
 function handleRequestMqttConnect(): void {
@@ -273,7 +337,7 @@ function handleConfirmAndConnect(): void {
   }
   actionFeedback.value = {
     type: 'ok',
-    message: '配置已确认，正在按当前参数应用 MQTT 与 UDP 连接。'
+    message: '配置已保存。请分别核对上方的 MQTT、规则监听和 UDP 运行状态。'
   }
   emit('confirm-and-connect')
 }
@@ -288,7 +352,9 @@ defineExpose({
   requestMqttConnection: handleRequestMqttConnect,
   startUdpTest: handleStartUdpTest,
   saveOffline: handleSaveOffline,
-  confirmAndConnect: handleConfirmAndConnect
+  confirmAndConnect: handleConfirmAndConnect,
+  copyDiagnostics,
+  diagnosticText
 })
 </script>
 
@@ -300,7 +366,7 @@ defineExpose({
           <div class="wizard-title-block">
             <h3>连接配置向导</h3>
             <p class="wizard-subtitle">
-              自由点击任意步骤填写并离线保存；缺少前置条件时仅限制依赖该条件的连接操作。
+            可直接选择步骤。第 3 步检查状态消息，第 4 步测试图传，第 5 步复制排障摘要。
             </p>
           </div>
           <div class="wizard-header-actions">
@@ -548,10 +614,11 @@ defineExpose({
             </div>
 
             <div class="form-item">
-              <label for="wizard-mqtt-password">密码（仅本次会话内存使用，不写入本地配置）</label>
+              <label for="wizard-mqtt-password">密码（仅保存在内存中，更改地址、端口或用户名后需重新输入）</label>
               <input
                 id="wizard-mqtt-password"
                 v-model="setup.runtimeMqttPassword.value"
+                @input="mqttSessionController.markEndpointChanged('password')"
                 type="password"
                 autocomplete="off"
                 placeholder="无需认证留空"
@@ -584,8 +651,8 @@ defineExpose({
                 MQTT 传输已连接，但规则监听注册失败（{{ mqttRuleListenerError || '未知错误' }}）。可点击「重试规则监听」或断开重连；已保存配置不会被清除。
               </p>
               <div v-if="mqttStatus === 'connected'" class="mini-stats">
-                <span>已发送 {{ mqttStats.messagesSent }} 条</span>
-                <span>已接收 {{ connectionStore.messagesReceived }} 条</span>
+                <span title="本机已提交给 MQTT 发送队列的累计数量，无法证明接收端已处理">启动后累计提交 {{ sentSinceLaunch ?? '—' }} 条</span>
+                <span>本次连接已接收 {{ connectionStore.messagesReceived }} 条</span>
                 <span v-if="connectionStore.lastMessageTime > 0">
                   最后消息 {{ new Date(connectionStore.lastMessageTime).toLocaleTimeString() }}
                 </span>
@@ -683,7 +750,7 @@ defineExpose({
               <button
                 type="button"
                 class="btn-primary-sm"
-                :disabled="!setup.canStartUdp.value"
+                :disabled="!setup.canStartUdp.value || udpRuntimePhase === 'starting'"
                 @click="handleStartUdpTest"
               >
                 启动 / 测试 UDP 图传
@@ -706,6 +773,9 @@ defineExpose({
               </div>
               <p v-if="udpRuntimePhase === 'error' && udpLastError" class="field-error">
                 {{ udpLastError }}
+              </p>
+              <p v-if="activeUdpSnapshot && udpDraftChanged" class="field-warning">
+                当前仍在监听 {{ activeUdpSnapshot.port }}，请点击「启动 / 测试 UDP 图传」应用新参数。
               </p>
               <div class="mini-stats">
                 <span>收包 {{ ((udpStats.totalBytes ?? 0) / 1024 / 1024).toFixed(2) }} MB</span>
@@ -792,10 +862,13 @@ defineExpose({
                   </div>
                   <div>
                     <dt>UDP 图传</dt>
-                    <dd>{{ udpRuntimeLabel }}（{{ udpOutputResolutionLabel }}）</dd>
+                    <dd>{{ udpRuntimeLabel }}（{{ udpOutputResolutionLabel }}）<span v-if="activeUdpSnapshot"> · 端口 {{ activeUdpSnapshot.port }}</span></dd>
                   </div>
                 </dl>
                 <div class="summary-quick-actions">
+                  <button type="button" class="modal-button-secondary copy-diagnostics" @click="copyDiagnostics">
+                    复制排障摘要
+                  </button>
                   <button
                     v-if="mqttStatus === 'connected' && mqttRuleListenerStatus === 'error'"
                     type="button"
@@ -822,6 +895,12 @@ defineExpose({
                   </button>
                 </div>
               </div>
+            </div>
+            <p v-if="mqttStatus === 'error' && mqttLastError" class="field-error">{{ mqttLastError }}</p>
+            <p v-if="udpRuntimePhase === 'error' && udpLastError" class="field-error">{{ udpLastError }}</p>
+            <div v-if="diagnosticText" class="diagnostic-result">
+              <p role="status">{{ copyFeedback }} 包含地址及编号，不含账号、密码或报文内容。</p>
+              <textarea :value="diagnosticText" rows="8" readonly aria-label="排障摘要" @focus="($event.target as HTMLTextAreaElement).select()" />
             </div>
           </section>
 
@@ -1352,6 +1431,7 @@ defineExpose({
 }
 
 .badge.error,
+.badge.udp-stalled,
 .badge.udp-error {
   background: rgba(239, 68, 68, 0.2);
   color: #f87171;
@@ -1434,6 +1514,18 @@ defineExpose({
 .hotkey-tip {
   font-size: 12px;
   color: rgba(255, 255, 255, 0.55);
+}
+
+.diagnostic-result textarea {
+  width: 100%;
+  box-sizing: border-box;
+  color: #deecfc;
+  background: #101a28;
+  border: 1px solid #49627b;
+  border-radius: 6px;
+  padding: 10px;
+  line-height: 1.5;
+  user-select: text;
 }
 
 .footer-actions {
