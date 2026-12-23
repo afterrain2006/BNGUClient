@@ -77,12 +77,6 @@ resources/ffmpeg-linux/
 # Vendored FFmpeg static libs (re-built via scripts/build-ffmpeg-minimal*)
 src-tauri/vendor/ffmpeg-static/
 
-# Local MQTT investigation data; not part of the public source release
-/artifacts/mqtt-handshake-fix-2026-10-17/
-/artifacts/mqtt-timeout-repro-2026-10-17/
+# Local captures, diagnostics and experiment outputs
+/artifacts/
 /docs/artifacts/
-
-# Local field-test captures and investigation scripts
-/artifacts/engine-debug-2026-10-24/
-/artifacts/native-video-2026-11-15/
-/artifacts/video-reference-2026-11-15/

@@ -44,14 +44,29 @@ BNGUClient/
 ├─ src-tauri/                     Rust 桌面后端，保留工具默认位置
 ├─ public/                        网页静态资源，保留 Vite 默认位置
 ├─ resources/                     程序运行配置与模板，保留既有读取路径
-├─ tools/                         Mock 和状态灯预览
+├─ tools/                         独立开发工具
+│  ├─ rm2026-mock-server/         本机模拟数据和图传
+│  ├─ native-video-probe/         视频解码与延迟测试
+│  └─ robot-state-preview/        状态灯预览
 ├─ tests/                         自动回归与目录/依赖边界检查
 ├─ scripts/                       协议生成、检查和构建命令
 ├─ docs/                          使用、调试、架构和交付文档
 └─ .github/workflows/             GitHub CI
 ```
 
-`dist`、`node_modules`、`src-tauri/target` 是自动生成的文件或下载的组件，不是平时修改代码的地方，也不应整份上传 GitHub。小工具自己的 `src`、`test`，以及 Rust 的目录保持它们原来的用法。
+## 源码、成品和本机数据
+
+日常开发使用 `main`。连接向导、赛季规则和桌面后端都在同一套源码中。只需要运行客户端时，下载 [Windows 正式版](https://github.com/afterrain2006/BNGUClient/releases/latest) 即可。
+
+| 本机路径 | 用途 |
+| --- | --- |
+| `src-tauri/target/release/BNGUClient.exe` | `npm.cmd run build:desktop` 生成的桌面程序 |
+| `build-lite/` | Windows 便携包和可选的原生图传构建输出 |
+| `dist/`、`node_modules/`、`src-tauri/target/` | 前端构建结果、下载的依赖和 Rust 编译产物 |
+| `artifacts/`、`docs/artifacts/` | 仅在本机保留的测试记录、日志和实验输出 |
+| 可执行程序旁的 `Cache/` | 默认的本机配置目录，更新前请备份，分发时请排除 |
+
+便携包的 `resources/` 和程序放在一起。现场排障说明和检查工具的源文件分别是 [field-test.md](field-test.md) 和 [field-check.cmd](../scripts/field-check.cmd)。
 
 ## 要改什么，去哪里
 
