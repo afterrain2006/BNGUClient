@@ -139,17 +139,18 @@ fn collect_ffmpeg_candidates() -> Vec<PathBuf> {
         }
     }
 
-    if let Ok(current_dir) = std::env::current_dir() {
-        for root in current_dir.ancestors().take(8) {
-            push_root_ffmpeg_candidates(&mut candidates, root, binary_name, platform_dir);
-        }
-    }
-
+    // A shortcut can have a different working directory. Prefer our own build.
     if let Ok(current_exe) = std::env::current_exe() {
         if let Some(exe_dir) = current_exe.parent() {
             for root in exe_dir.ancestors().take(10) {
                 push_root_ffmpeg_candidates(&mut candidates, root, binary_name, platform_dir);
             }
+        }
+    }
+
+    if let Ok(current_dir) = std::env::current_dir() {
+        for root in current_dir.ancestors().take(8) {
+            push_root_ffmpeg_candidates(&mut candidates, root, binary_name, platform_dir);
         }
     }
 
@@ -159,6 +160,15 @@ fn collect_ffmpeg_candidates() -> Vec<PathBuf> {
     }
 
     candidates
+}
+
+/// Do not launch a probe process on a normal native startup. The compatibility
+/// decoder still validates the executable before using it.
+pub(super) fn bundled_ffmpeg_present() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(ffmpeg_binary_name())))
+        .is_some_and(|path| path.is_file())
 }
 
 pub(super) fn describe_ffmpeg_candidates() -> String {
@@ -206,7 +216,7 @@ pub(super) fn find_ffmpeg() -> Option<String> {
 /// GPU-accelerated H.265 decoder using FFmpeg subprocess.
 ///
 /// Per-platform hwaccel probing order (first working one wins):
-///   - Windows: d3d11va → dxva2 → qsv → cuda
+///   - Windows: auto (including software if no HEVC accelerator works)
 ///   - Linux:   vaapi  → qsv   → cuda
 ///   - macOS:   videotoolbox
 ///   - Fallback: "auto" (lets FFmpeg pick, may go to software)
@@ -230,9 +240,9 @@ unsafe impl Send for GpuDecoder {}
 /// and still-alive FFmpeg process wins.
 fn preferred_hwaccels() -> &'static [&'static str] {
     if cfg!(target_os = "windows") {
-        // D3D11VA is the modern default on Windows; DXVA2 covers older GPUs.
-        // qsv / cuda require vendor-specific drivers but give lower CPU.
-        &["d3d11va", "dxva2", "qsv", "cuda", "auto"]
+        // This is the backup for native D3D11VA. An FFmpeg process can start
+        // even if the first HEVC packet will fail on a forced GPU device.
+        &["auto"]
     } else if cfg!(target_os = "macos") {
         &["videotoolbox", "auto"]
     } else {

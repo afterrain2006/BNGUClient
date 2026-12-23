@@ -320,7 +320,7 @@ test('CockpitViewport stays mounted and useCockpitVideo guards against stale sta
 
     statsHandler?.({ fps: 60, bytesPerSecond: 500000, stats: { receivedFrames: 120, decoderBackend: 'gpu-ffmpeg', outputWidth: 1920, outputHeight: 1080 } })
     assert.equal(store.udpStats.fps, 60)
-    assert.equal(video.udpDecoderBackendLabel.value, 'GPU FFmpeg')
+    assert.equal(video.udpDecoderBackendLabel.value, 'FFmpeg 兼容显示')
 
     // Switch to camera source
     await video.switchSource('camera', true)

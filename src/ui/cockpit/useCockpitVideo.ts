@@ -97,7 +97,7 @@ export function formatUdpDecoderBackendLabel(backend: string | undefined): strin
     case 'internal-ffmpeg':
       return '内置 FFmpeg'
     case 'gpu-ffmpeg':
-      return 'GPU FFmpeg'
+      return 'FFmpeg 兼容显示'
     case 'cpu-libde265':
       return 'CPU libde265'
     case 'mjpeg-passthrough':
@@ -112,6 +112,7 @@ export function formatUdpCodecModeLabel(
   requestedCodec: UdpCodecPreference,
   effectiveCodec: UdpCodecPreference
 ): string {
+  if (effectiveCodec === 'h265') return 'H.265 -> Native GPU'
   if (requestedCodec === 'auto') {
     return 'Auto -> Backend MJPEG'
   }
@@ -358,11 +359,7 @@ export function useCockpitVideo() {
   let udpCleanupHandler: (() => void) | null = null
   let udpStatsCleanupHandler: (() => void) | null = null
   let udpErrorCleanup: (() => void) | null = null
-  let udpFpsTimer: ReturnType<typeof setInterval> | null = null
   let udpStatsPollTimer: ReturnType<typeof setInterval> | null = null
-  let udpFrameCountForFps = 0
-  let udpBytesReceived = 0
-  let udpFpsStartTime = 0
   let lastUdpStatsSampleAt = 0
   let lastUdpStatsSampleBytes = 0
   let lastUdpStatsSampleFrames = 0
@@ -374,7 +371,6 @@ export function useCockpitVideo() {
   let udpRenderPumpScheduled = false
   let udpRenderPumpAnimation = 0
   let activeUdpCodec: ActiveUdpCodec | null = null
-  let lastUdpCodecDecisionReason = ''
   let decodeCapabilitiesPromise: Promise<DecodeCapabilities | null> | null = null
   let hasWarnedUnsupportedH264Selection = false
   let lastCompressedFrameDropLogAt = 0
@@ -611,9 +607,6 @@ export function useCockpitVideo() {
       outputHeight: 0
     }
     videoSize.value = { width: 0, height: 0 }
-    udpFrameCountForFps = 0
-    udpBytesReceived = 0
-    udpFpsStartTime = performance.now()
     lastUdpStatsSampleAt = 0
     lastUdpStatsSampleBytes = 0
     lastUdpStatsSampleFrames = 0
@@ -721,6 +714,15 @@ export function useCockpitVideo() {
     }
   }
 
+  function showMjpegStream(url: string, generation: number): void {
+    activeUdpCodec = 'mjpeg'
+    udpNativeActive.value = false
+    udpDirectCanvasActive.value = false
+    udpMjpegStreamUrl.value = `${url}${url.includes('?') ? '&' : '?'}t=${Date.now()}`
+    udpBackendMjpegActive.value = true
+    if (benchmarkMode) startMjpegBenchmark(generation)
+  }
+
   async function pollUdpBackendStatus(generation: number): Promise<void> {
     // Keep aging the last frame even when the backend stops emitting stats.
     if (!isAttemptActive(generation)) return
@@ -740,6 +742,16 @@ export function useCockpitVideo() {
         udpStreamStatus.value = 'error'
         stopUdpStatsPoller()
         return
+      }
+      // The native decoder lives on a worker thread. It may fail after start()
+      // returns. Adopt its fallback on this same receiver, leaving the saved
+      // preference on auto so the next connection tries the GPU again.
+      if (
+        udpNativeActive.value && activeUdpSnapshot.value?.renderer === 'auto' &&
+        status?.mjpegStreamUrl
+      ) {
+        showMjpegStream(status.mjpegStreamUrl, generation)
+        cameraStatus.value = `UDP [兼容显示] (${activeUdpSnapshot.value.port})`
       }
       if (status?.stats) {
         applyUdpStatsPayload({ stats: status.stats }, generation)
@@ -780,43 +792,6 @@ export function useCockpitVideo() {
       })()
     }
     return decodeCapabilitiesPromise
-  }
-
-  async function hasBackendH265Decode(): Promise<boolean> {
-    const capabilities = await getDecodeCapabilities()
-    return Boolean(
-      capabilities?.internalFfmpegAvailable ||
-        capabilities?.backendFfmpegAvailable ||
-        capabilities?.gpuDecodeAvailable
-    )
-  }
-
-  async function resolveUdpCodecPreference(
-    requestedCodec: UdpCodecPreference
-  ): Promise<UdpCodecPreference> {
-    if (requestedCodec === 'h264') {
-      lastUdpCodecDecisionReason = 'H.264 frontend decode removed; forcing backend MJPEG mode'
-      console.warn(`[UDP] ${lastUdpCodecDecisionReason}`)
-      return 'mjpeg'
-    }
-    if (requestedCodec === 'h265') {
-      const backendReady = await hasBackendH265Decode()
-      lastUdpCodecDecisionReason = backendReady
-        ? 'H.265 uses backend decoder and MJPEG renderer'
-        : 'H.265 requested but backend decoder availability is unknown; using MJPEG renderer'
-      console.log(`[UDP] ${lastUdpCodecDecisionReason}`)
-      return 'mjpeg'
-    }
-    if (requestedCodec === 'auto') {
-      const backendReady = await hasBackendH265Decode()
-      lastUdpCodecDecisionReason = backendReady
-        ? 'auto uses backend MJPEG renderer; backend H.265 decoder available'
-        : 'auto uses backend MJPEG renderer'
-      console.log(`[UDP] ${lastUdpCodecDecisionReason}`)
-      return 'mjpeg'
-    }
-    lastUdpCodecDecisionReason = `manual codec selection: ${requestedCodec}`
-    return 'mjpeg'
   }
 
   function shouldRenderViaLatestFrameQueue(frame: UdpFramePacket): boolean {
@@ -1054,10 +1029,6 @@ export function useCockpitVideo() {
     benchmarkNativeCleanup = null
     stopUdpStatsPoller()
 
-    if (udpFpsTimer) {
-      clearInterval(udpFpsTimer)
-      udpFpsTimer = null
-    }
 
     if (udpCleanupHandler) {
       udpCleanupHandler()
@@ -1135,7 +1106,6 @@ export function useCockpitVideo() {
     const hadUdpActivity =
       Boolean(udpCleanupHandler) ||
       Boolean(udpStatsCleanupHandler) ||
-      Boolean(udpFpsTimer) ||
       Boolean(udpStatsPollTimer) ||
       Boolean(udpMediaStream) ||
       udpBackendMjpegActive.value ||
@@ -1223,17 +1193,13 @@ export function useCockpitVideo() {
 
       const requestedUdpCodec = snapshot.codec as UdpCodecPreference
       console.log(`[UDP] Requested codec mode: ${requestedUdpCodec}`)
-      const effectiveUdpCodec = await resolveUdpCodecPreference(requestedUdpCodec)
-      if (!isAttemptActive(generation)) return
-
-      activeUdpCodec = effectiveUdpCodec as ActiveUdpCodec
       const preference = snapshot.renderer
       const capabilities = await getDecodeCapabilities()
       if (!isAttemptActive(generation)) return
 
-      const renderer =
+      let renderer =
         preference === 'auto'
-          ? requestedUdpCodec !== 'mjpeg' && capabilities?.nativeVideoAvailable
+          ? (requestedUdpCodec === 'auto' || requestedUdpCodec === 'h265') && capabilities?.nativeVideoAvailable
             ? 'native'
             : 'mjpeg'
           : preference
@@ -1251,7 +1217,15 @@ export function useCockpitVideo() {
           udpNativeActive.value = false
           return
         }
-        await syncNativeViewport()
+        try {
+          await syncNativeViewport()
+        } catch (error) {
+          if (!isAttemptActive(generation)) return
+          if (preference !== 'auto') throw error
+          console.warn('[UDP] 原生显示区域初始化失败，改用兼容显示', error)
+          udpNativeActive.value = false
+          renderer = 'mjpeg'
+        }
         if (!isAttemptActive(generation)) {
           udpNativeActive.value = false
           return
@@ -1264,18 +1238,9 @@ export function useCockpitVideo() {
 
       videoStatus.value = '正在初始化视频流...'
 
-      if (effectiveUdpCodec === 'mjpeg') {
-        udpCanvasCtx = null
-        console.log('[UDP] Backend MJPEG stream renderer selected')
-      } else {
-        udpCanvasCtx = udpCanvasEl.value.getContext('2d', {
-          alpha: false,
-          desynchronized: true
-        })
-        if (!udpCanvasCtx) {
-          throw new Error('无法创建 Canvas 2D 上下文')
-        }
-      }
+      // Both renderers decode in the backend and report their own frame counters.
+      activeUdpCodec = renderer === 'native' ? 'h265' : 'mjpeg'
+      udpCanvasCtx = null
 
       pendingUdpImage = null
       videoStatus.value = '正在启动 UDP 接收...'
@@ -1289,8 +1254,6 @@ export function useCockpitVideo() {
           if (!isAttemptActive(generation)) return
           udpStats.value.receivedFrames++
           udpStats.value.lastFrameTime = Date.now()
-          udpFrameCountForFps++
-          udpBytesReceived += frameData.data.byteLength
 
           if (shouldRenderViaLatestFrameQueue(frameData)) {
             enqueueUdpRenderFrame(frameData, generation)
@@ -1306,7 +1269,7 @@ export function useCockpitVideo() {
       }
       udpCleanupHandler = localFrameCleanup
 
-      if (effectiveUdpCodec === 'mjpeg' && globalThis.window.api.udpStream.onStats) {
+      if (globalThis.window.api.udpStream.onStats) {
         localStatsCleanup = globalThis.window.api.udpStream.onStats(
           (payload: UdpStatsEventPayload) => {
             if (!isAttemptActive(generation)) return
@@ -1325,13 +1288,13 @@ export function useCockpitVideo() {
         sourceHost: snapshot.sourceHost,
         port: snapshot.port,
         bufferSize: snapshot.bufferSize,
-        codec: effectiveUdpCodec,
+        codec: activeUdpCodec,
         requestedCodec: requestedUdpCodec,
         codecDecisionReason:
           renderer === 'native'
             ? 'H.265 decoded and presented on D3D11 GPU surfaces'
-            : lastUdpCodecDecisionReason,
-        renderer
+            : 'Backend MJPEG compatibility display',
+        renderer: renderer === 'native' && preference === 'auto' ? 'auto' : renderer
       })
 
       // Guard against stale start resolving after stop() or source switch
@@ -1355,48 +1318,24 @@ export function useCockpitVideo() {
       if (udpStartSuccess) {
         activeVideoSource.value = 'udp'
         udpStreamStatus.value = 'connected'
-        const codecLabel = formatUdpCodecModeLabel(requestedUdpCodec, effectiveUdpCodec)
         const mjpegStreamUrl =
           result && typeof result === 'object' && 'mjpegStreamUrl' in result
             ? String((result as { mjpegStreamUrl?: unknown }).mjpegStreamUrl || '')
             : ''
-        if (renderer === 'mjpeg') {
+        if (renderer === 'mjpeg' || (preference === 'auto' && mjpegStreamUrl)) {
           if (!mjpegStreamUrl) {
             throw new Error('Backend MJPEG stream URL missing')
           }
-          udpMjpegStreamUrl.value = `${mjpegStreamUrl}${
-            mjpegStreamUrl.includes('?') ? '&' : '?'
-          }t=${Date.now()}`
-          udpBackendMjpegActive.value = true
-          udpDirectCanvasActive.value = false
-          if (benchmarkMode) startMjpegBenchmark(generation)
+          renderer = 'mjpeg'
+          showMjpegStream(mjpegStreamUrl, generation)
         }
         cameraStatus.value = `UDP [${
           renderer === 'native' ? '原生硬解' : '兼容显示'
         }] (${snapshot.port})`
         videoStatus.value = '等待首帧...'
         wasConnected.value = true
-        if (effectiveUdpCodec === 'mjpeg') {
-          startUdpStatsPoller(generation)
-        }
-        console.log(
-          `[UDP] Negotiated codec mode: requested=${requestedUdpCodec}, effective=${effectiveUdpCodec}, renderer=${renderer}`
-        )
-
-        if (effectiveUdpCodec !== 'mjpeg') {
-          udpFpsTimer = setInterval(() => {
-            if (!isAttemptActive(generation)) return
-            const now = performance.now()
-            const elapsed = (now - udpFpsStartTime) / 1000
-            if (elapsed > 0) {
-              udpStats.value.fps = Math.round(udpFrameCountForFps / elapsed)
-              udpStats.value.bitrate = Math.round((udpBytesReceived * 8) / elapsed)
-            }
-            udpFrameCountForFps = 0
-            udpBytesReceived = 0
-            udpFpsStartTime = now
-          }, 1000)
-        }
+        startUdpStatsPoller(generation)
+        const codecLabel = formatUdpCodecModeLabel(requestedUdpCodec, activeUdpCodec)
 
         console.log(`[UDP] Video pipeline started (${codecLabel})`)
       } else {

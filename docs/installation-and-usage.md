@@ -11,6 +11,7 @@
 | 便携包里的文件 | 用途 |
 | --- | --- |
 | `BNGUClient.exe` | 启动客户端 |
+| `*.dll`、`ffmpeg.exe` | DLL 是原生硬解和外部 FFmpeg 共用的运行库。保留整套文件，客户端启动时需要加载其中的 DLL |
 | `resources/` | 机器人配置、地图和面板模板，需要和程序放在一起 |
 | `Cache/` | 首次运行后生成，保存本机的界面和连接设置 |
 | `field-check.cmd`、`现场排障.txt` | 查看本机端口占用、按步骤排查连接和图传问题 |
@@ -175,7 +176,7 @@ UDP 图传完全独立于比赛规则与 MQTT 连接，不需要先选择操控�
 1. 切换到向导 **步骤 4（UDP 视频图传）**：
    - **UDP 监听端口**：`3334`
    - **来源 IP 过滤（可选）**：本机调试推荐 **留空**（接收任意来源），或填写 `127.0.0.1`。**UDP 来源过滤已与 MQTT 主机解耦，修改 MQTT 主机不会覆盖这里的设置。**
-   - **编码类型**：默认选 **自动识别**（或按需选 H.265 / MJPEG）；**画面显示方式**：Windows 下可选自动选择、原生硬解或兼容 MJPEG。
+   - **编码类型**选「自动检测」，**画面显示方式**选「自动（GPU 优先，FFmpeg 备用）」。Windows 便携版收到 H.265 会优先使用原生硬解，原生初始化或显示失败时自动切到兼容显示。第 4 步的「解码」一栏会显示实际使用的方式。旧配置手动指定的显示方式会保留。
 2. 点击 **「启动 / 测试 UDP 图传」**，向导会把经校验的参数作为一份快照交给图传模块，并实时区分运行阶段：**端口已监听** → **等待首帧** → **有画面**（若启动异常则显示 **运行错误**，且不会清空已保存的合法配置）。
 3. 切换到 **步骤 5（配置确认与连接状态）**，核对配置摘要与运行状态后：
    - 点 **「离线保存」**：仅把当前合法参数保存到本地（首次或迁移后不自动连接）。
@@ -335,24 +336,24 @@ npm.cmd run tauri -- dev
 
 ### 生成能独立打开的程序
 
-项目根目录执行：
+Windows 默认包含原生 GPU 硬解。先按[原生视频说明](native-video.md)将共享版 FFmpeg SDK 放到 `src-tauri/vendor/ffmpeg/` 或设置 `BNGU_FFMPEG_SDK`，再在项目根目录执行以下命令。
 
 ```powershell
 npm.cmd run check
 npm.cmd run build:desktop
 ```
 
-成功后 Windows 程序在 **`src-tauri/target/release/BNGUClient.exe`**。可以从项目根目录运行：
+成功后可从项目根目录启动完整的 Windows 便携版。
 
 ```powershell
-& .\src-tauri\target\release\BNGUClient.exe
+& .\build-lite\native-video\BNGUClient.exe
 ```
 
-调试版命令是 `npm.cmd run tauri -- build --debug --no-bundle`，输出在 `src-tauri/target/debug/BNGUClient.exe`。不要把 debug 和 release 两份旧新程序弄混。
+只需兼容显示时使用 `npm.cmd run build:desktop:compat`，输出在 `src-tauri/target/release/BNGUClient.exe`。调试兼容版使用 `npm.cmd run tauri -- build --debug --no-bundle`，输出在 `src-tauri/target/debug/BNGUClient.exe`。
 
 这些构建会把网页内容放进程序，不需要再启动 Vite；但不等于只复制 exe 就能发给任何人。程序仍需要正确的运行环境和资源文件。
 
-需要 Windows 安装包时执行 `npm.cmd run build:installer`，安装器输出目录为 `src-tauri/target/release/bundle/nsis/`。生成安装包不代表已在干净电脑测试通过。`npm.cmd run build` 只输出 `dist` 网页文件，不产生 exe。
+兼容版 Windows 安装包使用 `npm.cmd run build:installer`，输出目录为 `src-tauri/target/release/bundle/nsis/`。分发 GPU 版请选择上述便携目录。生成安装包不代表已在干净电脑测试通过。`npm.cmd run build` 只输出 `dist` 网页文件，不产生 exe。
 
 ## 10. Linux 用户
 

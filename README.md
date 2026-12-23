@@ -5,7 +5,7 @@ BNGUClient 支持 RMUC 2026 和 2027，可查看机器人状态和图传画面�
 ## Windows 直接运行
 
 1. 打开 [最新正式版](https://github.com/afterrain2006/BNGUClient/releases/latest)，在附件中下载文件名以 `-win64.zip` 结尾的便携包。
-2. 完整解压到可写目录，双击 `BNGUClient.exe`。保留同目录的 `resources`。只运行客户端无需安装开发工具。
+2. 完整解压到可写目录，双击 `BNGUClient.exe`。保留同目录的 DLL、`ffmpeg.exe` 和 `resources`。只运行客户端无需安装开发工具。
 3. 启动后按下方的五步向导配置。遇到问题先看包内的 `现场排障.txt`，双击 `field-check.cmd` 可检查本机端口。
 
 已有客户端时，先退出程序并备份 `Cache` 和自行修改过的 `resources`。向队友分发时使用原始 ZIP，避免带上自己的连接配置。
@@ -39,7 +39,7 @@ npm.cmd run tauri -- dev
 | 1 · 比赛规则 | 首次默认 RMUC 2027。使用仓库自带的模拟服务时选 RMUC 2026。 |
 | 2 · 操控位置与机器人身份 | 选择阵营和岗位，核对自动生成的连接编号 `Client ID`。可单独选择要查看的机器人。 |
 | 3 · MQTT 数据通信 | 填写提供状态消息的选手端地址。同机默认使用 `127.0.0.1` 和端口 `3333`。点「连接 MQTT」，检查规则监听已就绪、接收计数持续增加。 |
-| 4 · UDP 视频图传 | 核对本机接收端口，默认 `3334`。点「启动 / 测试 UDP 图传」，检查画面和帧数持续更新。 |
+| 4 · UDP 视频图传 | 核对本机接收端口，默认 `3334`。显示选「自动（GPU 优先，FFmpeg 备用）」。点「启动 / 测试 UDP 图传」，检查画面和帧数持续更新。 |
 | 5 · 配置确认与连接状态 | 核对身份、消息和图传状态，选择「仅确认并保存」或「确认并应用连接」。遇到故障可点「复制排障摘要」。 |
 
 重启后，已确认且有效的配置可触发一次 MQTT 自动连接尝试。密码不会保存，图传需要单独启动。确认设备和现场条件允许后，再手动启用键鼠控制。
@@ -87,9 +87,9 @@ BNGUClient/
 
 ## 想生成 exe 或更新代码
 
-Windows 在项目根目录运行 `npm.cmd run build:desktop`，完成后程序在 `src-tauri/target/release/BNGUClient.exe`。`npm run build` **只生成网页文件，不生成 exe**。
+Windows 默认构建包含 H.265 原生 GPU 硬解和 FFmpeg 备用显示。先按[原生视频说明](docs/native-video.md)准备 Windows x64 共享版 FFmpeg SDK，然后运行 `npm.cmd run build:desktop`。打开 `build-lite/native-video/BNGUClient.exe`。分发前请指定新的空目录，例如 `npm.cmd run build:desktop -- -PortableOutput build-lite/clean-release`，避免带上个人 Cache。
 
-要编译新的 Windows H.265 原生显示版本，或比较两种显示方式的延迟，见 [原生视频说明](docs/native-video.md)。普通构建仍使用兼容路径。
+只需要兼容显示时运行 `npm.cmd run build:desktop:compat`。开发命令 `npm.cmd run tauri -- dev` 默认也使用兼容路径。`npm run build` 只生成网页文件。
 
 不要只把 exe 拷到另一台电脑就认为能用了，还要确认程序需要的资源文件和运行环境。安装包、Linux 启动和安全更新步骤见 [安装指南](docs/installation-and-usage.md)。
 

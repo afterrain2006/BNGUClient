@@ -24,7 +24,14 @@ void check(HRESULT hr, const char* op) {
 }
 struct CodecError : std::runtime_error { using std::runtime_error::runtime_error; };
 void avcheck(int value, const char* op) {
-    if (value < 0) { char text[256]; av_strerror(value, text, sizeof(text)); throw CodecError(std::string(op) + ": " + text); }
+    if (value >= 0) return;
+    char text[256];
+    av_strerror(value, text, sizeof(text));
+    auto message = std::string(op) + ": " + text;
+    // Damaged packets can recover at the next IDR. Device and allocation
+    // errors need a different decoder, even if reported by libavcodec.
+    if (value == AVERROR_INVALIDDATA) throw CodecError(message);
+    throw std::runtime_error(message);
 }
 void errorText(char* dest, size_t length, const char* text) {
     if (dest && length) snprintf(dest, length, "%s", text);

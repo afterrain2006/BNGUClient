@@ -468,6 +468,47 @@ test('UDP is independent of MQTT host, passes validated snapshot, and distinguis
     assert.match(video.udpRuntimeLabel.value, /运行错误/)
     assert.match(video.udpLastError.value, /端口已被占用/)
     shouldFailStart = false
+
+    // Keep the auto preference across a late native failure and a reconnect.
+    const autoSnapshot = { ...snapRes.snapshot, codec: 'auto', renderer: 'auto' }
+    const startOriginal = backend.start
+    backend.start = async cfg => {
+      receivedStartConfigs.push(cfg)
+      return { success: true, renderer: 'native' }
+    }
+    await video.startUdpWithSnapshot(autoSnapshot)
+    assert.equal(receivedStartConfigs.at(-1).renderer, 'auto')
+    assert.equal(receivedStartConfigs.at(-1).codec, 'h265')
+    assert.equal(video.udpNativeActive.value, true)
+    assert.equal(video.udpBackendMjpegActive.value, false)
+    await video.stopUdpStream()
+    backend.getStatus = async () => ({ running: true, mjpegStreamUrl: 'http://127.0.0.1:19001/udp.mjpg' })
+    await video.startUdpWithSnapshot(autoSnapshot)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(video.udpNativeActive.value, false)
+    assert.equal(video.udpBackendMjpegActive.value, true)
+    assert.equal(video.activeUdpSnapshot.value.renderer, 'auto')
+    await video.stopUdpStream()
+    backend.getStatus = async () => ({ running: true })
+    await video.startUdpWithSnapshot(autoSnapshot)
+    assert.equal(video.udpNativeActive.value, true)
+    await video.stopUdpStream()
+    backend.start = startOriginal
+
+    const setViewport = backend.setNativeViewport
+    backend.setNativeViewport = async () => { throw new Error('test viewport failure') }
+    await video.startUdpWithSnapshot(autoSnapshot)
+    assert.equal(receivedStartConfigs.at(-1).renderer, 'mjpeg')
+    assert.equal(video.udpBackendMjpegActive.value, true)
+    assert.equal(video.activeUdpSnapshot.value.renderer, 'auto')
+    await video.stopUdpStream()
+    const calls = receivedStartConfigs.length
+    await video.startUdpWithSnapshot({ ...autoSnapshot, renderer: 'native' })
+    assert.equal(receivedStartConfigs.length, calls)
+    assert.equal(video.udpRuntimePhase.value, 'error')
+    assert.match(video.udpLastError.value, /test viewport failure/)
+    backend.setNativeViewport = setViewport
+
     backend.getStatus = async () => ({ running: false })
     await video.startUdpWithSnapshot(snapRes.snapshot)
     await new Promise(resolve => setImmediate(resolve))

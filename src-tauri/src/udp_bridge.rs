@@ -1,8 +1,7 @@
 //! UDP video bridge.
 //!
-//! Receives raw UDP video, assembles fragments, decodes H.265 in-process
-//! and exposes the result to Tauri as binary `Channel` JPEG frames or a
-//! backend MJPEG stream.
+//! Assemble UDP fragments and present HEVC on the GPU when available.
+//! The compatibility path publishes JPEG frames over a loopback stream.
 //!
 //! Submodules:
 //! - [`stats`]         — lock-free statistics (`AtomicStats`, `UdpStats`).
@@ -18,7 +17,7 @@ mod stats;
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use std::sync::{Arc, Condvar, Mutex as StdMutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -40,9 +39,7 @@ use crate::video_decoder::SmartDecoder;
 
 use self::assembly::{drop_in_flight_frame, drop_stale_in_flight_frames, FrameAssembly, FramePool};
 use self::codec_detect::detect_frame_type;
-use self::mjpeg::{
-    MjpegBroadcaster, MjpegStreamServer, MJPEG_FALLBACK_MAX_FPS, MJPEG_FALLBACK_QUALITY,
-};
+use self::mjpeg::{MjpegStreamServer, MJPEG_FALLBACK_MAX_FPS, MJPEG_FALLBACK_QUALITY};
 use self::stats::AtomicStats;
 
 // ==================== Public types ====================
@@ -89,12 +86,96 @@ pub struct LatestMjpegFrame {
 
 // ==================== Bridge state ====================
 
+/// Each receiver owns its own output. A late decoder failure cannot switch
+/// the next session, and the native path never starts a JPEG server.
+struct StreamOutput {
+    auto_fallback: bool,
+    auto_detect: bool,
+    mjpeg: OnceLock<MjpegStreamServer>,
+}
+
+impl StreamOutput {
+    fn new(renderer: &str, codec: &str, native_available: bool) -> Result<Self, String> {
+        let native = match renderer {
+            "auto" => native_available && matches!(codec, "auto" | "h265"),
+            "native" if !native_available => {
+                return Err("此版本未包含原生硬解，请选择兼容显示".into())
+            }
+            "native" if codec == "mjpeg" => return Err("原生硬解需要 H.265 视频".into()),
+            "native" => true,
+            "mjpeg" => false,
+            _ => return Err("Unknown video renderer".into()),
+        };
+        let output = Self {
+            auto_fallback: renderer == "auto",
+            auto_detect: renderer == "auto" && codec == "auto",
+            mjpeg: OnceLock::new(),
+        };
+        if !native {
+            output.start_mjpeg()?;
+        }
+        Ok(output)
+    }
+
+    fn start_mjpeg(&self) -> Result<(), String> {
+        if self.mjpeg.get().is_none() {
+            let server = MjpegStreamServer::start()?;
+            // A detected JPEG and a native startup error can race. Keep one server.
+            let _ = self.mjpeg.set(server);
+        }
+        Ok(())
+    }
+
+    fn native_failed(&self, reason: &str) -> Result<(), String> {
+        if !self.auto_fallback {
+            return Err(format!("原生硬解失败：{reason}，可切换兼容显示"));
+        }
+        warn!(%reason, "native video unavailable, switching to FFmpeg compatibility output");
+        self.start_mjpeg()
+    }
+
+    fn url(&self) -> Option<String> {
+        self.mjpeg.get().map(|server| server.url.clone())
+    }
+}
+
+#[test]
+fn automatic_hevc_uses_native_until_a_failure_then_reuses_one_mjpeg_server() {
+    for codec in ["auto", "h265"] {
+        let output = StreamOutput::new("auto", codec, true).unwrap();
+        assert!(output.url().is_none());
+        output.native_failed("device unavailable").unwrap();
+        let url = output.url().unwrap();
+        assert!(url.starts_with("http://127.0.0.1:"));
+        output.native_failed("device lost").unwrap();
+        assert_eq!(output.url().unwrap(), url);
+        let next = StreamOutput::new("auto", codec, true).unwrap();
+        assert!(next.url().is_none());
+    }
+}
+
+#[test]
+fn renderer_selection_respects_explicit_choices_and_non_native_inputs() {
+    let native = StreamOutput::new("native", "h265", true).unwrap();
+    assert!(native.native_failed("device unavailable").is_err());
+    assert!(native.url().is_none());
+    assert!(StreamOutput::new("native", "h265", false).is_err());
+    assert!(StreamOutput::new("native", "mjpeg", true).is_err());
+    for (renderer, codec, available) in [
+        ("auto", "mjpeg", true),
+        ("auto", "h265", false),
+        ("mjpeg", "h265", true),
+    ] {
+        let output = StreamOutput::new(renderer, codec, available).unwrap();
+        assert!(output.url().is_some());
+    }
+}
+
 pub struct UdpBridgeState {
     pub config: StdMutex<Option<UdpConfig>>,
     pub stats: Arc<AtomicStats>,
     pub running_task: StdMutex<Option<JoinHandle<()>>>,
-    mjpeg_server: StdMutex<Option<MjpegStreamServer>>,
-    mjpeg_stream_url: StdMutex<Option<String>>,
+    output: StdMutex<Option<Arc<StreamOutput>>>,
     /// Current abort signal. Replaced on every start so the previous
     /// receive loop's notification can never affect the new run.
     pub abort_handle: StdMutex<Arc<Notify>>,
@@ -109,8 +190,7 @@ impl Default for UdpBridgeState {
             config: StdMutex::new(None),
             stats: Arc::new(AtomicStats::default()),
             running_task: StdMutex::new(None),
-            mjpeg_server: StdMutex::new(None),
-            mjpeg_stream_url: StdMutex::new(None),
+            output: StdMutex::new(None),
             abort_handle: StdMutex::new(Arc::new(Notify::new())),
             lifecycle: tokio::sync::Mutex::new(()),
         }
@@ -120,8 +200,8 @@ impl Default for UdpBridgeState {
 impl UdpBridgeState {
     pub fn latest_mjpeg_frame_bytes(&self) -> Option<(u64, u32, u32, Vec<u8>)> {
         let broadcaster = {
-            let guard = self.mjpeg_server.lock().unwrap();
-            let server = guard.as_ref()?;
+            let guard = self.output.lock().unwrap();
+            let server = guard.as_ref()?.mjpeg.get()?;
             Arc::clone(&server.broadcaster)
         };
 
@@ -170,7 +250,6 @@ const FRAME_ASSEMBLY_SWEEP_INTERVAL: Duration = Duration::from_millis(20);
 struct PendingH265Frame {
     data: Vec<u8>,
     enqueued_at: Instant,
-    #[allow(dead_code)]
     is_keyframe: bool,
     reset_decoder: bool,
     sequence: u16,
@@ -190,14 +269,18 @@ struct H265Worker {
 
 impl H265Worker {
     fn stop(&mut self) {
-        self.alive.store(false, Ordering::Relaxed);
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
         {
-            let (_lock, cvar) = &*self.slot;
+            // Synchronize with the empty-queue check so the worker cannot
+            // miss a stop notification just before going to sleep.
+            let (lock, cvar) = &*self.slot;
+            let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+            self.alive.store(false, Ordering::Relaxed);
             cvar.notify_all();
         }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        let _ = handle.join();
     }
 }
 
@@ -228,10 +311,8 @@ async fn stop_internal(state: &UdpBridgeState) -> Result<bool, String> {
             }
         }
     }
-    if let Some(mut server) = state.mjpeg_server.lock().unwrap().take() {
-        server.stop();
-    }
-    *state.mjpeg_stream_url.lock().unwrap() = None;
+    // MjpegStreamServer::drop stops the listener when the receiver has exited.
+    state.output.lock().unwrap().take();
     Ok(true)
 }
 
@@ -356,25 +437,30 @@ pub async fn udp_stream_start(
     info!(addr = %bind_addr, "UDP listening (high-perf assembly engine)");
 
     let requested_output_codec = config.codec.clone();
-    let native = match config.renderer.as_deref().unwrap_or("mjpeg") {
-        "native" if crate::native_video::AVAILABLE => true,
-        "native" => return Err("此版本未包含原生硬解，请选择兼容显示".into()),
-        "mjpeg" | "auto" => false,
-        _ => return Err("Unknown video renderer".into()),
-    };
-    let native_target = if native {
+    let output = Arc::new(StreamOutput::new(
+        config.renderer.as_deref().unwrap_or("auto"),
+        config.requested_codec.as_deref().unwrap_or("auto"),
+        crate::native_video::AVAILABLE,
+    )?);
+    let native_target = if output.mjpeg.get().is_none() {
         #[cfg(windows)]
         {
-            let window = app
+            let hwnd = app
                 .get_webview_window("main")
-                .ok_or("Main window unavailable")?;
-            let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as usize;
-            Some((
-                hwnd,
-                app.state::<crate::native_video::NativeVideoState>()
-                    .0
-                    .clone(),
-            ))
+                .ok_or_else(|| "Main window unavailable".to_string())
+                .and_then(|window| window.hwnd().map_err(|e| e.to_string()));
+            match hwnd {
+                Ok(hwnd) => Some((
+                    hwnd.0 as usize,
+                    app.state::<crate::native_video::NativeVideoState>()
+                        .0
+                        .clone(),
+                )),
+                Err(reason) => {
+                    output.native_failed(&reason)?;
+                    None
+                }
+            }
         }
         #[cfg(not(windows))]
         {
@@ -383,6 +469,7 @@ pub async fn udp_stream_start(
     } else {
         None
     };
+    let native = native_target.is_some();
     let output_codec = if native { "native" } else { "mjpeg" }.to_string();
     if requested_output_codec != "mjpeg" && !native {
         info!(
@@ -392,18 +479,8 @@ pub async fn udp_stream_start(
     }
     let source_filter = parse_source_host_filter(config.source_host.as_deref())?;
     let jpeg_quality = config.jpeg_quality.unwrap_or(MJPEG_FALLBACK_QUALITY);
-    let (mjpeg_broadcaster, mjpeg_stream_url) = if output_codec == "mjpeg" {
-        let server = MjpegStreamServer::start()?;
-        let url = server.url.clone();
-        let broadcaster = Arc::clone(&server.broadcaster);
-        *state.mjpeg_stream_url.lock().unwrap() = Some(url.clone());
-        *state.mjpeg_server.lock().unwrap() = Some(server);
-        info!(%url, "backend MJPEG stream ready");
-        (Some(broadcaster), Some(url))
-    } else {
-        *state.mjpeg_stream_url.lock().unwrap() = None;
-        (None, None)
-    };
+    let mjpeg_stream_url = output.url();
+    *state.output.lock().unwrap() = Some(output.clone());
 
     let stats = state.stats.clone();
     let app_handle = app.clone();
@@ -436,7 +513,7 @@ pub async fn udp_stream_start(
             channel,
             output_codec,
             source_filter,
-            mjpeg_broadcaster,
+            output,
             jpeg_quality,
             native_target,
         )
@@ -472,7 +549,12 @@ pub async fn udp_stream_get_status(
         .as_ref()
         .is_some_and(|task| !task.is_finished());
     let stats = state.stats.snapshot();
-    let mjpeg_stream_url = state.mjpeg_stream_url.lock().unwrap().clone();
+    let mjpeg_stream_url = state
+        .output
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|out| out.url());
     Ok(serde_json::json!({
         "running": running,
         "stats": stats,
@@ -530,7 +612,7 @@ async fn udp_receive_loop(
     frame_channel: Channel<InvokeResponseBody>,
     output_codec: String,
     source_filter: Option<IpAddr>,
-    mjpeg_broadcaster: Option<Arc<MjpegBroadcaster>>,
+    output: Arc<StreamOutput>,
     jpeg_quality: u8,
     native_target: Option<(usize, Arc<StdMutex<crate::native_video::Viewport>>)>,
 ) {
@@ -570,7 +652,7 @@ async fn udp_receive_loop(
         let alive = Arc::clone(&h265_alive);
         let ch_w = frame_channel.clone();
         let stats_w = Arc::clone(&stats);
-        let mjpeg_w = mjpeg_broadcaster.clone();
+        let output_w = output.clone();
         let app_w = app.clone();
         let frame_interval = Duration::from_millis((1000 / MJPEG_FALLBACK_MAX_FPS.max(1)) as u64);
         let handle = std::thread::Builder::new()
@@ -583,8 +665,11 @@ async fn udp_receive_loop(
                         Err(e) => {
                             error!(error = %e, "native video initialization failed");
                             stats_w.errors.fetch_add(1, Ordering::Relaxed);
-                            let _ = app_w.emit("udp-stream-error", format!("原生硬解初始化失败：{e}；可切换兼容显示"));
-                            return;
+                            if let Err(error) = output_w.native_failed(&e) {
+                                let _ = app_w.emit("udp-stream-error", error);
+                                return;
+                            }
+                            None
                         }
                     },
                     None => None,
@@ -598,6 +683,9 @@ async fn udp_receive_loop(
                         let (lock, cvar) = &*slot;
                         let mut guard = lock.lock().unwrap();
                         while guard.frames.is_empty() && alive.load(Ordering::Relaxed) {
+                            if native_dec.is_some() && output_w.mjpeg.get().is_some() {
+                                native_dec = None;
+                            }
                             guard = cvar.wait(guard).unwrap();
                         }
                         let pending = guard.frames.pop_front();
@@ -613,6 +701,9 @@ async fn udp_receive_loop(
 
                     stats_w.record_decode_queue_wait(pending.enqueued_at.elapsed());
 
+                    if output_w.mjpeg.get().is_some() {
+                        native_dec = None;
+                    }
                     if let Some(d) = native_dec.as_mut() {
                         let began = Instant::now();
                         let result = d.decode(&pending.data, pending.sequence, pending.reset_decoder);
@@ -650,11 +741,30 @@ async fn udp_receive_loop(
                             Err(e) => {
                                 error!(error = %e.message, "native video decode/present failed");
                                 stats_w.errors.fetch_add(1, Ordering::Relaxed);
-                                let _ = app_w.emit("udp-stream-error", format!("原生硬解失败：{}；可切换兼容显示", e.message));
-                                break;
+                                if let Err(error) = output_w.native_failed(&e.message) {
+                                    let _ = app_w.emit("udp-stream-error", error);
+                                    break;
+                                }
+                                native_dec = None;
+                                // The replacement decoder can immediately reuse an IDR.
+                                // A dependent frame must wait for a fresh keyframe.
+                                if !pending.is_keyframe {
+                                    let (lock, _) = &*slot;
+                                    let mut guard = lock.lock().unwrap();
+                                    let dropped = guard.frames.len() as u32;
+                                    guard.frames.clear();
+                                    guard.needs_keyframe = true;
+                                    guard.warming_up = true;
+                                    stats_w.dropped_frames.fetch_add(dropped + 1, Ordering::Relaxed);
+                                    stats_w.decode_queue_depth.store(0, Ordering::Relaxed);
+                                    stats_w.decoder_waiting_keyframe.store(true, Ordering::Relaxed);
+                                    continue;
+                                }
                             }
                         }
-                        continue;
+                        if native_dec.is_some() {
+                            continue;
+                        }
                     }
 
                     if pending.reset_decoder {
@@ -689,14 +799,14 @@ async fn udp_receive_loop(
                                 .map(|d| d.as_millis() as u64)
                                 .unwrap_or(0);
                             stats_w.last_frame_time.store(ts, Ordering::Relaxed);
-                            if let Some(mjpeg) = &mjpeg_w {
+                            if let Some(server) = output_w.mjpeg.get() {
                                 stats_w.set_frame_dimensions(
                                     jpeg.width,
                                     jpeg.height,
                                     jpeg.width,
                                     jpeg.height,
                                 );
-                                mjpeg.publish(jpeg.data, jpeg.width, jpeg.height);
+                                server.broadcaster.publish(jpeg.data, jpeg.width, jpeg.height);
                             } else {
                                 // Non-MJPEG fallback should be rare, but keep a compact
                                 // JPEG IPC path instead of ever sending raw YUV again.
@@ -870,7 +980,7 @@ async fn udp_receive_loop(
                                     &mut decoder,
                                     &output_codec,
                                     &h265_slot,
-                                    &mjpeg_broadcaster,
+                                    &output,
                                 );
                             }
                             continue;
@@ -948,7 +1058,7 @@ async fn udp_receive_loop(
                                         &mut decoder,
                                         &output_codec,
                                         &h265_slot,
-                                        &mjpeg_broadcaster,
+                                        &output,
                                     );
                                 }
                             }
@@ -1150,9 +1260,19 @@ fn send_frame_to_frontend(
     decoder: &mut Option<SmartDecoder>,
     output_codec: &str,
     h265_slot: &Arc<(StdMutex<H265DecodeQueue>, Condvar)>,
-    mjpeg_broadcaster: &Option<Arc<MjpegBroadcaster>>,
+    output: &StreamOutput,
 ) {
-    if output_codec == "native" && info.r#type != "h265" {
+    if output.auto_detect && info.r#type == "jpeg" && output.mjpeg.get().is_none() {
+        if let Err(error) = output.start_mjpeg() {
+            let _ = app.emit("udp-stream-error", error);
+            return;
+        }
+        // Wake an idle worker so it releases its native surface for JPEG.
+        let (lock, cvar) = &**h265_slot;
+        let _guard = lock.lock().unwrap();
+        cvar.notify_one();
+    }
+    if output_codec == "native" && output.mjpeg.get().is_none() && info.r#type != "h265" {
         if stats.errors.fetch_add(1, Ordering::Relaxed) == 0 {
             let _ = app.emit(
                 "udp-stream-error",
@@ -1162,16 +1282,16 @@ fn send_frame_to_frontend(
         stats.dropped_frames.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    if output_codec == "mjpeg" && info.r#type == "jpeg" {
+    if info.r#type == "jpeg" {
         stats.received_frames.fetch_add(1, Ordering::Relaxed);
         stats
             .last_frame_time
             .store(info.timestamp, Ordering::Relaxed);
         stats.set_decoder_backend("mjpeg-passthrough");
-        if let Some(mjpeg) = mjpeg_broadcaster {
+        if let Some(server) = output.mjpeg.get() {
             let (width, height) = jpeg_dimensions(&data).unwrap_or((0, 0));
             stats.set_frame_dimensions(width, height, width, height);
-            mjpeg.publish(data, width, height);
+            server.broadcaster.publish(data, width, height);
         } else {
             send_channel_frame(
                 frame_channel,

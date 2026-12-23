@@ -334,8 +334,11 @@ impl SmartDecoder {
 #[tauri::command]
 pub fn get_decode_capabilities() -> serde_json::Value {
     let internal_available = cfg!(feature = "internal-ffmpeg");
-    let gpu_available = find_ffmpeg().is_some();
-    let strategy = if internal_available {
+    let gpu_available = (crate::native_video::AVAILABLE && gpu::bundled_ffmpeg_present())
+        || find_ffmpeg().is_some();
+    let strategy = if crate::native_video::AVAILABLE {
+        "Native D3D11VA first, then FFmpeg MJPEG, then CPU"
+    } else if internal_available {
         "Internal FFmpeg first, auto-fallback to CPU"
     } else {
         "GPU first, auto-fallback to CPU"

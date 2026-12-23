@@ -1,6 +1,6 @@
 # 原生硬解显示视频
 
-Windows 构建可单独启用 `native-video` 功能，收到 H.265 后直接使用显卡解码和显示。血条、准星、小地图和菜单继续由现有界面叠在视频上。当前 Windows 便携包使用兼容显示。
+Windows 便携包和默认桌面构建启用 `native-video`。H.265 视频优先走 Windows 的 D3D11VA 硬件解码接口，直接在显卡上显示。血条、准星、小地图和菜单继续由现有界面叠在视频上。
 
 旧版路径仍保留，便于兼容其他电脑和对比效果。原生路径跳过“转 JPEG → 本机 HTTP → 浏览器解 JPEG”，不会把解码后的整帧画面读回 CPU。显卡内部仍需要做颜色转换和写入显示表面，因此这里不把它称作完全没有复制。
 
@@ -8,9 +8,11 @@ Windows 构建可单独启用 `native-video` 功能，收到 H.265 后直接使�
 
 按 P 打开连接向导，在第 4 步找到「画面显示方式」。
 
-- **自动选择**：包含原生功能的 Windows 版本优先原生显示；普通版本使用兼容显示。MJPEG 来源请把“编码类型”明确选为 MJPEG，或直接选兼容显示。
-- **原生硬解（Windows）**：直接显示 H.265，需要显卡和驱动支持。不支持时会提示错误，可手动切换兼容显示。
-- **兼容显示（MJPEG）** 使用 JPEG 显示路径。
+- **自动（GPU 优先，FFmpeg 备用）** 是默认选项。H.265 优先使用原生 GPU 硬解。原生初始化、设备或显示失败时，保持 UDP 监听并切换到兼容显示。重新启动图传会再试 GPU。遇到损坏的码流会先等下一个关键帧。自动检测到 MJPEG 时直接显示收到的 JPEG 帧。
+- **原生硬解（Windows）** 强制使用显卡解码 H.265，失败会提示错误，便于排查驱动问题。
+- **兼容显示（FFmpeg / MJPEG）** 对 H.265 调用随包的 `ffmpeg.exe`，由它选择可用的解码方式，再将 JPEG 帧送到界面。外部程序不可用时仍可尝试内置 CPU 解码。高分辨率输入在此路径下默认缩至最高 720p。
+
+原生路径也使用 FFmpeg 的动态库解析 H.265，正常显示时无需运行外部 `ffmpeg.exe`。保留所有随包 DLL，否则 Windows 可能无法启动客户端。
 
 改完后重新连接视频生效。监听地址、端口、机器人编号和 MQTT 设置不需要因为显示方式不同而改变。
 
@@ -18,17 +20,18 @@ Windows 构建可单独启用 `native-video` 功能，收到 H.265 后直接使�
 
 ## 编译带原生显示功能的 Windows 客户端
 
-这是单独启用的构建选项，普通构建方式仍可用，不要求所有队友先安装 FFmpeg 开发库。准备好通常的 Node.js、Rust、Visual Studio C++ 编译环境，再下载 **Windows x64 共享版 FFmpeg SDK**。压缩包中应当同时有 `include`、`lib`、`bin` 三个目录，只有 `ffmpeg.exe` 的压缩包不够。
+准备好 Node.js、Rust、Visual Studio C++ 编译环境，再下载 **Windows x64 共享版 FFmpeg SDK**。压缩包中应当同时有 `include`、`lib`、`bin` 三个目录和 `LICENSE.txt`。使用便携包的队友无需安装 SDK。
 
-本机验证使用了 [BtbN FFmpeg 8.1 共享版](https://github.com/BtbN/FFmpeg-Builds/releases)。把 SDK 解压后，在项目根目录运行：
+本机验证使用了 [BtbN FFmpeg 8.1 共享版](https://github.com/BtbN/FFmpeg-Builds/releases)。可将 SDK 解压至 `src-tauri/vendor/ffmpeg/`，或在项目根目录执行以下命令指定实际路径。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/build-native-video.ps1 -FfmpegSdk "D:/依赖/ffmpeg-sdk"
+$env:BNGU_FFMPEG_SDK = "D:/依赖/ffmpeg-sdk"
+npm.cmd run build:desktop
 ```
 
 完成后运行 `build-lite/native-video/BNGUClient.exe`。把同目录下的 DLL、FFmpeg 程序和 `resources` 文件夹一起保留；不要只拷贝主程序。
 
-脚本默认生成便于本地验证的开发构建；加 `-Release` 生成发布构建。原生与旧版都可在同一个程序里选择。`native-video` 和原先的 `internal-ffmpeg` 构建选项不能同时启用，避免混用两套 FFmpeg 库。
+缺少 SDK 时默认构建会停止并说明原因。只需兼容显示时可显式运行 `npm.cmd run build:desktop:compat`。直接运行 `scripts/build-native-video.ps1` 不加 `-Release` 时，开发版单独放在 `build-lite/native-video-debug/`。`native-video` 和 `internal-ffmpeg` 不能同时启用。
 
 ## 对比延迟
 

@@ -719,9 +719,9 @@ defineExpose({
                   :value="setup.draft.common.udp.renderer"
                   @change="handleUdpRendererChange"
                 >
-                  <option value="auto">自动选择</option>
+                  <option value="auto">自动（GPU 优先，FFmpeg 备用）</option>
                   <option value="native">原生硬解（Windows）</option>
-                  <option value="mjpeg">兼容显示（MJPEG）</option>
+                  <option value="mjpeg">兼容显示（FFmpeg / MJPEG）</option>
                 </select>
               </div>
 
