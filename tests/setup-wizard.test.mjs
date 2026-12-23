@@ -496,7 +496,10 @@ test('UDP is independent of MQTT host, passes validated snapshot, and distinguis
     backend.start = startOriginal
 
     const setViewport = backend.setNativeViewport
-    backend.setNativeViewport = async () => { throw new Error('test viewport failure') }
+    // Construct the fixture outside the bundled callback. Otherwise each
+    // expected stack trace contains the entire inlined application data URL.
+    const viewportError = new Error('test viewport failure')
+    backend.setNativeViewport = async () => { throw viewportError }
     await video.startUdpWithSnapshot(autoSnapshot)
     assert.equal(receivedStartConfigs.at(-1).renderer, 'mjpeg')
     assert.equal(video.udpBackendMjpegActive.value, true)
