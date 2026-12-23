@@ -95,4 +95,7 @@ Windows 默认构建包含 H.265 原生 GPU 硬解和 FFmpeg 备用显示。先�
 
 ## 来源与许可证
 
-参考原项目是 [JNU-SHARK/SharkClient](https://github.com/JNU-SHARK/SharkClient)，保留其作者贡献与代码历史。项目许可证为 [GPL-3.0](LICENSE)，第三方代码保留各自的许可证。
+客户端基于 [JNU-SHARK/SharkClient](https://github.com/JNU-SHARK/SharkClient) 开发。客户端整体及其基于上游的修改继续适用 [GNU GPL 第 3 版](LICENSE)，保留上游版权和贡献者声明。
+
+由 afterrain2006（jasonwjc2006）独立创作、可与客户端分开使用的代码和文档采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE-MITNC)，包括 [RM2026 模拟服务器](tools/rm2026-mock-server/)、[视频测试工具](tools/native-video-probe/)中的原创脚本和独立撰写的测试说明。该授权仅适用于这些作品单独使用时的原创部分，不给 GPL 许可的客户端附加限制。上游代码、派生补丁、第三方组件、协议文件和非原创素材保留原有许可。
+

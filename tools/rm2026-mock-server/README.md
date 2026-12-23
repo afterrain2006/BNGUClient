@@ -111,3 +111,7 @@ npm.cmd run typecheck --prefix tools/rm2026-mock-server
 ```
 
 本工具没有 `build` 命令，直接用上述检查和 dev 启动即可。
+
+## 许可证
+
+此独立模拟服务器的原创代码、测试及文档采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)。此许可不向 Anthropic 及条款列明的其他主体授予使用权。客户端的 GPL 授权保持不变。协议定义、外部依赖和第三方素材不在本许可范围内。

@@ -47,3 +47,7 @@ git -C "D:/同学客户端源码" apply --ignore-space-change "D:/BNGUClient/too
 `--ignore-space-change` 用于兼容该快照中已有的 CRLF 换行。补丁仅在独立测试缓存里明确启用后启动测量，不会自动连接机器人。
 
 脚本参数包括 `--peer-exe`、`--peer-root`、`--exe`、`--ffmpeg`、`--clip`、`--output`。`--source-resolution` 标注 720p 或 1080p；`--prewarm` 在正式测试前给同学端发送 8 秒、15 帧/秒的视频，用于单独比较已启动后的稳定路径；`--unthrottled` 仅给两个测试进程设置相同的浏览器后台调度参数。启用预热的结果不能拿来比较冷启动速度。
+
+## 许可证
+
+独立编写的测试脚本采用 [MIT + NO CLAUDE（MITNC-1.0）](../../LICENSE-MITNC)。本授权不覆盖基于其他项目的补丁、第三方库、关联的客户端代码或外部测试素材。
